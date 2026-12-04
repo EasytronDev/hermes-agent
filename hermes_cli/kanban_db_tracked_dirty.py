@@ -36,18 +36,6 @@ _TRACKED_DIRTY_TIMEOUT = 10
 _WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
 
 
-# Workspace kinds whose ``workspace_path`` may point at a git checkout whose
-# dirt the operator must see at completion time. ``scratch`` is excluded: it is
-# not a repo and already has its own artifact-preservation gate.
-_TRACKED_DIRTY_KINDS = ("worktree", "dir")
-
-# Cap on the porcelain lines we parse and report. A worktree with thousands of
-# untracked files must not blow up the run metadata (and the DB row).
-_TRACKED_DIRTY_MAX_FILES = 200
-
-_TRACKED_DIRTY_TIMEOUT = 10
-
-
 def _tracked_dirty_files(workspace: Path, repo_root: Path) -> Optional[list[str]]:
     """``<relpath>:<git status>`` entries for the dirty files in *workspace*.
 
