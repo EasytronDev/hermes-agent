@@ -122,11 +122,11 @@ def _gateway_scandir() -> Optional[Path]:
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from hermes_cli.service_manager import S6_DYNAMIC_SCANDIR
-    except Exception:
+    except (ImportError, OSError):
         return None
     try:
         scandir = Path(S6_DYNAMIC_SCANDIR)
-    except Exception:
+    except TypeError:
         return None
     return scandir if scandir.is_dir() else None
 
@@ -162,7 +162,7 @@ def _cleanup_orphan_gateway_slots() -> None:
     try:
         from hermes_cli.service_manager import get_service_manager
         mgr = get_service_manager()
-    except Exception:
+    except (ImportError, RuntimeError):
         return
 
     # The home whose profiles make a slot legitimate. In a container the
@@ -191,12 +191,19 @@ def _cleanup_orphan_gateway_slots() -> None:
         return
 
     removed = 0
+    failures = []
     for name in orphans:
         try:
             mgr.unregister_profile_gateway(name)
             removed += 1
-        except Exception:
-            pass
+        except (OSError, RuntimeError) as exc:
+            # One stuck slot must not stop the others: s6 may refuse to reap a
+            # supervise child that is still shutting down. Report it and go on.
+            failures.append(f"{name} ({exc})")
+    if failures:
+        print(f"[cleanup] could not unregister {len(failures)} orphan s6 gateway slot(s): "
+              f"{'; '.join(failures[:5])}{'...' if len(failures) > 5 else ''}",
+              file=sys.stderr, flush=True)
     if removed:
         print(f"[cleanup] removed {removed} orphan s6 gateway slot(s): "
               f"{', '.join(sorted(orphans)[:12])}{'...' if len(orphans) > 12 else ''}",
@@ -1854,13 +1861,7 @@ def main() -> int:
             print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
 
     skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
-
-    # Close the s6-slot leak the suite opened: every test that creates a profile
-    # registered a REAL slot in the container's gateway scandir (the sandbox does
-    # not redirect it), and nothing unregistered it. Remove them here, after the
-    # last file ran, so the slots do not outlive the suite.
-    _cleanup_orphan_gateway_slots()
-
+    _cleanup_orphan_gateway_slots()  # closes the s6-slot leak the suite opened
     if failures:
         _print_failure_report(failures, repo_root)
         return 1
