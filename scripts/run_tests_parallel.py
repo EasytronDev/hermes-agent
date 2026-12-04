@@ -88,6 +88,120 @@ def _rmtree_force(path: str) -> None:
             pass
     shutil.rmtree(path, onerror=_chmod_retry)
 
+
+# ── s6 gateway-slot cleanup ───────────────────────────────────────────────────
+# The container's per-profile gateway slots live in a FIXED path
+# (``hermes_cli.service_manager.S6_DYNAMIC_SCANDIR`` = /run/hermes-service), which
+# is NOT redirected by the test sandbox: conftest redirects HERMES_HOME but the
+# scandir is a hardcoded module constant. So every test that creates a profile
+# (``hermes profile create`` → the s6-register hook) leaves a REAL slot behind in
+# the production container's scandir.
+#
+# The slot outlives the test for two reasons, and BOTH have to be closed:
+#   1. the profile dir lives under the test's HERMES_HOME (a tmpdir) → pytest
+#      deletes it, but the slot dir in /run/hermes-service has no such owner;
+#   2. the per-file cleanup kills the process and removes the temproot, but
+#      nothing ever unregisters the s6 slot.
+#
+# Left behind, the slots accumulate across runs (43 observed on one host) and
+# each one is a supervised s6 service: the nested s6-svscan spawns a
+# s6-supervise + s6-log pair per slot, and the profile-gateways reconciler
+# walks them on every rescan. Under enough accumulated slots the host load
+# average climbs into the hundreds and the production gateway gets SIGTERM'd
+# mid-turn (observed: loadavg 120, gateway down 3x in one day).
+#
+# The cleanup below unregisters ONLY slots whose profile has no home on disk,
+# so a real profile's slot is never touched.
+
+def _gateway_scandir() -> Optional[Path]:
+    """The container's per-profile gateway scandir, or None off-container.
+
+    Read from the module constant rather than hardcoded, so a future relocation
+    of the constant is followed automatically.
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from hermes_cli.service_manager import S6_DYNAMIC_SCANDIR
+    except Exception:
+        return None
+    try:
+        scandir = Path(S6_DYNAMIC_SCANDIR)
+    except Exception:
+        return None
+    return scandir if scandir.is_dir() else None
+
+
+def _real_profile_names(home: Path) -> set:
+    """Names of profiles that have a home directory (so their slot is legitimate)."""
+    names = set()
+    profiles_dir = home / "profiles"
+    try:
+        for entry in profiles_dir.iterdir():
+            if entry.is_dir() and not entry.name.startswith("_"):
+                names.add(entry.name)
+    except OSError:
+        pass
+    return names
+
+
+def _cleanup_orphan_gateway_slots() -> None:
+    """Unregister s6 gateway slots left behind by tests (no profile on disk).
+
+    A slot is an orphan when its ``gateway-<name>`` dir exists in the scandir
+    but no ``<home>/profiles/<name>`` directory exists. The root profile's slot
+    (``gateway-default``) maps to the home itself, so it is never an orphan.
+
+    Uses the supported ``S6ServiceManager.unregister_profile_gateway`` (s6-svc -d
+    → s6-svwait -D → s6-svscanctl -an → rmtree) so s6 reaps the supervise child
+    and releases its handles; a bare rmtree would leave the supervise process
+    running against a deleted directory.
+    """
+    scandir = _gateway_scandir()
+    if scandir is None:
+        return
+    try:
+        from hermes_cli.service_manager import get_service_manager
+        mgr = get_service_manager()
+    except Exception:
+        return
+
+    # The home whose profiles make a slot legitimate. In a container the
+    # production home is /opt/data; tests set HERMES_HOME to a tmpdir, whose
+    # profiles are already gone — so a slot is only legitimate if a profile
+    # with that name exists under the PRODUCTION home.
+    home = Path(os.environ.get("HERMES_HOME") or "/opt/data")
+    if not (home / "profiles").is_dir():
+        home = Path("/opt/data")
+    legit = _real_profile_names(home)
+    legit.add("default")
+
+    orphans = []
+    try:
+        for entry in scandir.iterdir():
+            if not entry.is_dir() or not entry.name.startswith("gateway-"):
+                continue
+            name = entry.name[len("gateway-"):]
+            if name in legit:
+                continue
+            orphans.append(name)
+    except OSError:
+        return
+
+    if not orphans:
+        return
+
+    removed = 0
+    for name in orphans:
+        try:
+            mgr.unregister_profile_gateway(name)
+            removed += 1
+        except Exception:
+            pass
+    if removed:
+        print(f"[cleanup] removed {removed} orphan s6 gateway slot(s): "
+              f"{', '.join(sorted(orphans)[:12])}{'...' if len(orphans) > 12 else ''}",
+              flush=True)
+
 def _runner_scratch_root() -> str:
     """Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
     gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
@@ -1740,6 +1854,12 @@ def main() -> int:
             print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
 
     skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
+
+    # Close the s6-slot leak the suite opened: every test that creates a profile
+    # registered a REAL slot in the container's gateway scandir (the sandbox does
+    # not redirect it), and nothing unregistered it. Remove them here, after the
+    # last file ran, so the slots do not outlive the suite.
+    _cleanup_orphan_gateway_slots()
 
     if failures:
         _print_failure_report(failures, repo_root)
