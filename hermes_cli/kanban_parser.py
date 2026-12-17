@@ -271,6 +271,14 @@ _SPECS = [
         _arg("--task", help="Only show diagnostics for one task id"),
         _json_flag(help="Emit JSON (structured) instead of the default human table"),
     ], aliases=["diag"], help="List active diagnostics on the current board"),
+    _cmd("digest", [
+        _arg("--hours", type=int, default=48,
+             help="Deadline in hours for a question waiting on the owner (default: 48)"),
+        _arg("--all", action="store_true",
+             help="Include groups whose question was already answered"),
+        _json_flag(help="Emit JSON (structured) instead of the default human text"),
+    ], aliases=["owner-digest"],
+        help="One grouped digest of the cards waiting on the owner (needs_input)"),
     _cmd("link", [_arg("parent_id"), _arg("child_id")], help="Add a parent->child dependency"),
     _cmd("unlink", [_arg("parent_id"), _arg("child_id")], help="Remove a parent->child dependency"),
     _cmd("claim", [
