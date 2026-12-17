@@ -13,13 +13,25 @@ eight days of ``task_events``):
 * the cooldown was ONE number (``DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS``)
   applied to every card from the moment its worker died, so a card that died
   at second T came back at second T+300;
-* the fleet therefore re-created the burst that produced the wall: 1.79
-  rate-limited run-ends per second, and 1.70 respawns per second, measured
-  over 6 695 rate-limited runs;
+* the cards therefore came back TOGETHER: 1.79 rate-limited run-ends per
+  second, 1.70 respawns per second, measured over 6 695 rate-limited runs,
+  and 69% of the respawns landed in a second that another respawn also
+  landed in;
 * the community's answer to exactly this shape is the same one this module
   implements — ``RetryPolicy(..., jitter=True)``
   (https://docs.temporal.io): the offset exists precisely to SPREAD the
   retry.
+
+WHAT THE JITTER DOES NOT DO (measured, and stated here so the next reader
+does not inherit a false premise): the provider's 429 in this fleet is a
+closed PLAN BUDGET ("The Token Plan usage limit has been reached ... buy
+credits"), not a per-minute window, and the refusal follows the state of
+the quota, not the rate of the starts — inside the hours whose quota had
+room the refusal was 0% at every rate, and inside the hours whose quota was
+gone it was high at every rate. Spreading the respawn therefore changes
+WHEN the fleet discovers the wall, not WHETHER the wall exists; the waste
+that remains (a worker boot plus three provider attempts per quota-wall
+hit) is a separate concern.
 
 The offset is drawn ONCE per card, at the moment the run that died is
 recorded, and PERSISTED in that run's metadata (``respawn_jitter_seconds``).
