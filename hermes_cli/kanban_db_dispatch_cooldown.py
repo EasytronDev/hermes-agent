@@ -318,7 +318,7 @@ def _finished_pr_ref(pr_comments: list[tuple[int, str]]) -> Optional[str]:
         return None
     try:
         state = prs.pull_request_state(ref)
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover - defensive  # health: allow BLE001 -- best-effort by design: an unknown state keeps the guard holding (fail-safe)
         _log.debug("PR state lookup raised for %s: %s", ref.slug, exc)
         return None
     return ref.slug if state == prs.PRState.CLOSED else None
