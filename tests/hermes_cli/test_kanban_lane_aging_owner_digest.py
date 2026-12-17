@@ -191,7 +191,7 @@ def test_digest_marks_an_answered_question_as_asked(kanban_home):
     now = int(time.time())
     with kbc.connect() as conn:
         asked = _block_needs_input(conn, "[PROMOTE] promote the release", blocked_at=now - 3600)
-        answered = kb.create_task(conn, title="[PROMOTE] promote the release (done)",
+        answered = kb.create_task(conn, title="[PROMOTE] promote the release",
                                   assignee="worker")
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status='done' WHERE id=?", (answered,))
@@ -201,6 +201,44 @@ def test_digest_marks_an_answered_question_as_asked(kanban_home):
     assert group.asked is True
     assert group.cards[0].task_id == asked
     assert "ja perguntado" in digest.render()
+
+
+def test_a_shared_label_does_not_silence_an_unanswered_question(kanban_home):
+    """Regression: the label alone must NOT decide "already answered".
+
+    Measured on the live board, ``[GATE]`` covers 23 sibling cards asking
+    entirely different questions. Keying "already answered" on the label
+    would silence a question the owner was never asked, which is worse than
+    asking twice: the question disappears from the owner's queue.
+    """
+    now = int(time.time())
+    with kbc.connect() as conn:
+        waiting = _block_needs_input(conn, "[GATE] the QA gate on develop", blocked_at=now - 3600)
+        unrelated = kb.create_task(conn, title="[GATE] PR #1036 · the gate failed", assignee="worker")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (unrelated,))
+        digest = kdig.build_digest(conn)
+
+    group = next(g for g in digest.groups if g.key == "gate")
+    assert group.asked is False, "a different question under the same label was never answered"
+    assert group.cards[0].task_id == waiting
+    assert digest.unanswered_count == 1
+
+
+def test_digest_marker_suppresses_the_repeat(kanban_home):
+    """Once the digest was sent, the same question is not asked again."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        _block_needs_input(conn, "[PROMOTE] promote the release", blocked_at=now - 3600)
+        first = kdig.build_digest(conn)
+        assert first.unanswered_count == 1
+
+        with kb.write_txn(conn):
+            kdig.mark_digest_sent(conn, first)
+
+        second = kdig.build_digest(conn)
+        assert second.unanswered_count == 0, "the question was already put to the owner"
+        assert second.groups[0].asked is True
 
 
 def test_digest_ignores_other_block_kinds(kanban_home):
@@ -238,10 +276,19 @@ def test_mark_digest_sent_persists_the_marker(kanban_home):
             (tid, kdig.DIGEST_EVENT_KIND),
         ).fetchall()
         assert len(rows) == 1
-        assert json.loads(rows[0]["payload"])["group"] == "promote"
+        payload = json.loads(rows[0]["payload"])
+        assert payload["group"] == "promote"
+        assert payload["question"] == kdig.question_key("[PROMOTE] promote the release")
 
 
 def test_group_key_falls_back_to_the_title(kanban_home):
     assert kdig.group_key("[GATE] the gate failed") == "gate"
     assert kdig.group_key("no label here") == "no label here"
     assert kdig.group_key("") == ""
+
+
+def test_question_key_is_the_whole_title(kanban_home):
+    """The strict key: same label, different question -> different key."""
+    assert kdig.question_key("[GATE] one") == kdig.question_key("[GATE] one")
+    assert kdig.question_key("[GATE] one") != kdig.question_key("[GATE] two")
+    assert kdig.question_key("") == ""

@@ -64,6 +64,26 @@ _NOISE_RE = re.compile(r"[^\w]+", re.UNICODE)
 _ANSWERED_STATUSES = ("done", "archived")
 
 
+def question_key(title: Optional[str]) -> str:
+    """The *question* a card asks, keyed on the whole title.
+
+    This is the strict key: two cards share a question only when their whole
+    titles match after normalization. Used to decide whether a question was
+    already answered.
+
+    Measured 2026-12-17 across the live boards: none of the seven waiting
+    cards has a ``done``/``archived`` sibling with the same full title, so no
+    live card is wrongly marked as answered. The loose ``[LABEL]`` key is
+    *not* usable for this: ``[GATE]`` alone covers 23 sibling cards with
+    entirely different questions, so keying "already answered" on it would
+    silence a question that was never answered.
+    """
+    text = (title or "").strip()
+    if not text:
+        return ""
+    return _NOISE_RE.sub(" ", text.lower()).strip()
+
+
 def group_key(title: Optional[str]) -> str:
     """The digest group a card belongs to, derived from its title.
 
@@ -127,12 +147,13 @@ class DigestGroup:
 
     @property
     def asked(self) -> bool:
-        """True when this group was already reported to the owner.
+        """True when every card in this group was already put to the owner.
 
-        A group that was already digested is not asked again — that is what
-        stops the owner from seeing the same request on every report.
+        A group is asked only when *all* of its cards are asked: a group
+        where one card was answered and another was not still has a question
+        outstanding, and the owner must still see it.
         """
-        return any(card.answered for card in self.cards)
+        return bool(self.cards) and all(card.answered for card in self.cards)
 
 
 @dataclass
@@ -251,21 +272,51 @@ def _blocked_at_for(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return normalize_epoch_seconds(row["created_at"])
 
 
-def _answered_groups(conn: sqlite3.Connection) -> set[str]:
-    """The question groups that have already been answered.
+def _answered_questions(conn: sqlite3.Connection) -> set[str]:
+    """The questions that have already been answered.
 
-    A card whose group label also appears on a card that already reached
-    ``done``/``archived`` means the owner dealt with that question. Those
-    groups must not be asked again.
+    A card whose *whole title* also appears on a card that already reached
+    ``done``/``archived`` means the owner dealt with that exact question.
+    Those questions must not be asked again.
+
+    The key is the full normalized title, not the ``[LABEL]``: measured on the
+    live boards, ``[GATE]`` covers 23 sibling cards asking different
+    questions, so a label-level match would silence questions nobody
+    answered.
     """
     try:
         rows = conn.execute(
-            "SELECT title, status FROM tasks WHERE status IN (?, ?)",
+            "SELECT title FROM tasks WHERE status IN (?, ?)",
             _ANSWERED_STATUSES,
         ).fetchall()
     except sqlite3.Error:
         return set()
-    return {group_key(row["title"]) for row in rows if group_key(row["title"])}
+    return {question_key(row["title"]) for row in rows if question_key(row["title"])}
+
+
+def _digested_questions(conn: sqlite3.Connection) -> set[str]:
+    """The questions already put to the owner through the digest.
+
+    Read from the ``owner_digest`` events this module writes, so the marker
+    survives a restart and is visible in the card's own history.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT payload FROM task_events WHERE kind = ?", (DIGEST_EVENT_KIND,)
+        ).fetchall()
+    except sqlite3.Error:
+        return set()
+    keys: set[str] = set()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            key = payload.get("question")
+            if isinstance(key, str) and key:
+                keys.add(key)
+    return keys
 
 
 def collect_waiting_cards(
@@ -291,14 +342,15 @@ def collect_waiting_cards(
         ).fetchall()
     except sqlite3.Error:
         return []
-    answered = _answered_groups(conn)
+    answered = _answered_questions(conn)
+    digested = _digested_questions(conn)
     cards: list[WaitingCard] = []
     for row in rows:
         blocked_at = _blocked_at_for(conn, row["id"])
         waited = age_seconds(blocked_at, now=now)
         if waited is None:
             waited = age_seconds(row["created_at"], now=now)
-        key = group_key(row["title"])
+        key = question_key(row["title"])
         cards.append(
             WaitingCard(
                 task_id=row["id"],
@@ -310,7 +362,7 @@ def collect_waiting_cards(
                 deadline_at=deadline_for(blocked_at, deadline_hours=deadline_hours),
                 waited_seconds=waited,
                 reason=_reason_for(conn, row["id"]),
-                answered=bool(key) and key in answered,
+                answered=bool(key) and (key in answered or key in digested),
             )
         )
     return cards
@@ -344,8 +396,8 @@ def mark_digest_sent(
     """Record that this digest was put to the owner.
 
     Writes one ``owner_digest`` event per card in the digest, carrying the
-    group key. A later digest sees the group as already asked and stops
-    re-asking it. Returns the number of events written.
+    card's *question* key. A later digest sees that question as already asked
+    and stops re-asking it. Returns the number of events written.
 
     The event is the persistence: it lives in the same append-only log the
     rest of the board state lives in, so the marker survives a restart and is
@@ -357,6 +409,9 @@ def mark_digest_sent(
         if group.asked:
             continue
         for card in group.cards:
+            key = question_key(card.title)
+            if not key:
+                continue
             try:
                 conn.execute(
                     "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
@@ -364,7 +419,8 @@ def mark_digest_sent(
                     (
                         card.task_id,
                         DIGEST_EVENT_KIND,
-                        json.dumps({"group": group.key, "cards": len(group.cards)}),
+                        json.dumps({"question": key, "group": group.key,
+                                    "cards": len(group.cards)}),
                         current,
                     ),
                 )
