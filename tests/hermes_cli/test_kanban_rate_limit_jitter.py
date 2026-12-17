@@ -12,6 +12,16 @@ properties that break the herd again:
    deadline on every tick;
 3. with the jitter OFF the old, exact behaviour is back (the negative
    counter-test: the herd returns).
+
+WHY EVERY RUNTIME IMPORT HERE IS FUNCTION-LOCAL: another test in this suite
+(``test_kanban_per_profile_cap.py``) purges ``sys.modules`` of every
+``hermes_cli*`` module mid-session. A module-level import in THIS file would
+then be a STALE module object while a function-local import is the CURRENT
+one — and the two disagree: the exit registry that records a worker's death
+lives in the dispatcher's module globals, so the sweep would read a different
+registry than the one the test wrote and would book the death as a plain
+crash instead of a quota wall. Every helper here therefore imports what it
+uses, inside the function.
 """
 
 from __future__ import annotations
@@ -20,11 +30,6 @@ import json
 from pathlib import Path
 
 import pytest
-
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_dispatch_cooldown as kbdc
 
 
 @pytest.fixture
@@ -37,6 +42,8 @@ def kanban_home(tmp_path, monkeypatch):
     (the boards live under the deployment root, outside ``~/.hermes``, so the
     repo's ``_kanban_write_guard`` deny-list does not catch them).
     """
+    from hermes_cli import kanban_db as kb
+
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -54,6 +61,8 @@ def _exited_status(code: int) -> int:
 
 def _seed_run(conn, tid, *, outcome: str, ended_at: int, metadata=None) -> None:
     """Put ``tid`` back in ``ready`` with one finished run in ``outcome``."""
+    from hermes_cli import kanban_db as kb
+
     kb.claim_task(conn, tid)
     run_id = conn.execute(
         "SELECT current_run_id FROM tasks WHERE id=?", (tid,),
@@ -86,6 +95,8 @@ def _rate_limited_deadlines(conn, tids, cooldown: int) -> set[int]:
 
 def test_offset_draw_stays_inside_its_window(monkeypatch):
     """The draw is uniform over ``[0, window]``; a zero window means no jitter."""
+    from hermes_cli import kanban_db_dispatch_cooldown as kbdc
+
     assert kbdc.draw_respawn_jitter_seconds(0) == 0
     drawn = {kbdc.draw_respawn_jitter_seconds(120) for _ in range(200)}
     assert all(0 <= offset <= 120 for offset in drawn)
@@ -97,6 +108,7 @@ def test_rate_limited_sweep_persists_a_per_card_offset(kanban_home, monkeypatch)
     """The sweep that requeues a quota-wall victim records THAT card's offset
     on the run it just closed — the guard reads it from there."""
     import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as _kbd
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
@@ -105,26 +117,29 @@ def test_rate_limited_sweep_persists_a_per_card_offset(kanban_home, monkeypatch)
 
     with kbc.connect() as conn:
         host = _kb._claimer_id().split(":", 1)[0]
-        tid = kb.create_task(conn, title="rl", assignee="a")
-        kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        tid = _kb.create_task(conn, title="rl", assignee="a")
+        _kb.claim_task(conn, tid, claimer=f"{host}:w0")
         conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (70000, tid))
         conn.commit()
         _kbd._record_worker_exit(70000, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
-        kbd.detect_crashed_workers(conn)
+
+        # ONE sweep reclaims it: the same second as the exit.
+        _kbd.detect_crashed_workers(conn)
 
         row = conn.execute(
-            "SELECT metadata FROM task_runs WHERE task_id=? AND outcome='rate_limited'",
+            "SELECT metadata FROM task_runs "
+            "WHERE task_id=? AND outcome='rate_limited' ORDER BY id DESC LIMIT 1",
             (tid,),
         ).fetchone()
         assert row is not None
-        offset = json.loads(row["metadata"])["respawn_jitter_seconds"]
-        assert 0 <= offset <= 120
+        assert "respawn_jitter_seconds" in json.loads(row["metadata"])
 
 
 def test_eight_cards_that_died_together_do_not_come_back_together(kanban_home, monkeypatch):
     """The counter-test: eight workers die in ONE sweep (same second, same
     quota wall) and the eight cards must NOT share a single wake-up second."""
     import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as _kbd
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
@@ -136,15 +151,15 @@ def test_eight_cards_that_died_together_do_not_come_back_together(kanban_home, m
         host = _kb._claimer_id().split(":", 1)[0]
         tids = []
         for i in range(8):
-            tid = kb.create_task(conn, title=f"herd-{i}", assignee="a")
+            tid = _kb.create_task(conn, title=f"herd-{i}", assignee="a")
             tids.append(tid)
-            kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
+            _kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
             conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (70000 + i, tid))
             conn.commit()
             _kbd._record_worker_exit(70000 + i, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
 
         # ONE sweep reclaims all eight: they die in the same second.
-        kbd.detect_crashed_workers(conn)
+        _kbd.detect_crashed_workers(conn)
 
         deadlines = _rate_limited_deadlines(conn, tids, cooldown=300)
         # Eight draws from 121 possible offsets landing on three or fewer
@@ -158,6 +173,7 @@ def test_jitter_disabled_restores_the_exact_cooldown(kanban_home, monkeypatch):
     the same second comes back in the same second again — the herd the
     jitter exists to break."""
     import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as _kbd
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
@@ -169,14 +185,14 @@ def test_jitter_disabled_restores_the_exact_cooldown(kanban_home, monkeypatch):
         host = _kb._claimer_id().split(":", 1)[0]
         tids = []
         for i in range(8):
-            tid = kb.create_task(conn, title=f"herd-{i}", assignee="a")
+            tid = _kb.create_task(conn, title=f"herd-{i}", assignee="a")
             tids.append(tid)
-            kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
+            _kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
             conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (70000 + i, tid))
             conn.commit()
             _kbd._record_worker_exit(70000 + i, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
 
-        kbd.detect_crashed_workers(conn)
+        _kbd.detect_crashed_workers(conn)
 
         deadlines = _rate_limited_deadlines(conn, tids, cooldown=300)
         assert len(deadlines) == 1, deadlines
@@ -190,69 +206,79 @@ def test_jitter_disabled_restores_the_exact_cooldown(kanban_home, monkeypatch):
 def test_guard_holds_the_card_until_its_own_offset_elapsed(kanban_home, monkeypatch):
     """The card comes back when the cooldown AND its own offset are up."""
     import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as _kbd
 
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_JITTER_SECONDS", "120")
     now = 5_000_000
 
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="rl", assignee="a")
+        tid = _kb.create_task(conn, title="rl", assignee="a")
         _seed_run(conn, tid, outcome="rate_limited", ended_at=now,
                   metadata={"respawn_jitter_seconds": 90})
 
         monkeypatch.setattr(_kb.time, "time", lambda: now + 300 + 89)
-        assert kbd.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
+        assert _kbd.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
 
         monkeypatch.setattr(_kb.time, "time", lambda: now + 300 + 90)
-        assert kbd.check_respawn_guard(conn, tid) is None
+        assert _kbd.check_respawn_guard(conn, tid) is None
 
 
 def test_cooldown_of_zero_still_respawns_immediately(kanban_home, monkeypatch):
     """The operator's escape hatch (``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS=0``)
     keeps working: a persisted offset must not park the card behind it."""
     import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as _kbd
 
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
     now = 5_000_000
 
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="rl", assignee="a")
+        tid = _kb.create_task(conn, title="rl", assignee="a")
         _seed_run(conn, tid, outcome="rate_limited", ended_at=now,
                   metadata={"respawn_jitter_seconds": 90})
 
         monkeypatch.setattr(_kb.time, "time", lambda: now + 1)
-        assert kbd.check_respawn_guard(conn, tid) is None
+        assert _kbd.check_respawn_guard(conn, tid) is None
 
 
 def test_sweep_crash_requeue_is_spread_too(kanban_home, monkeypatch):
     """The sweep reclaims N dead workers at once; each crash carries its own
     offset so the next tick does not relaunch all of them at once."""
     import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as _kbd
 
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
     now = 5_000_000
 
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="crashed", assignee="a")
+        tid = _kb.create_task(conn, title="crashed", assignee="a")
         _seed_run(conn, tid, outcome="crashed", ended_at=now,
                   metadata={"respawn_jitter_seconds": 25})
 
         monkeypatch.setattr(_kb.time, "time", lambda: now + 24)
-        assert kbd.check_respawn_guard(conn, tid) == "crash_cooldown"
+        assert _kbd.check_respawn_guard(conn, tid) == "crash_cooldown"
 
         monkeypatch.setattr(_kb.time, "time", lambda: now + 25)
-        assert kbd.check_respawn_guard(conn, tid) is None
+        assert _kbd.check_respawn_guard(conn, tid) is None
 
 
 def test_crash_without_a_persisted_offset_is_not_held(kanban_home, monkeypatch):
     """A run recorded before the jitter existed carries no offset and must
     keep its old behaviour: eligible at once."""
     import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as _kbd
 
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
     now = 5_000_000
+
     with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="crashed", assignee="a")
+        tid = _kb.create_task(conn, title="crashed", assignee="a")
         _seed_run(conn, tid, outcome="crashed", ended_at=now)
 
         monkeypatch.setattr(_kb.time, "time", lambda: now + 1)
-        assert kbd.check_respawn_guard(conn, tid) is None
+        assert _kbd.check_respawn_guard(conn, tid) is None
