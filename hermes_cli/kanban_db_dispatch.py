@@ -1104,7 +1104,10 @@ def _classify_dead_worker_exit(
                 # the run: the guard lets it back in only after the cooldown
                 # AND this offset are up. Without it every card that hit the
                 # same wall in the same second came back in the same second
-                # and the fleet re-created the burst that produced the wall.
+                # and the fleet re-created the burst that hit the wall. (The
+                # wall itself is the provider's closed plan budget — spreading
+                # the respawn changes WHEN the fleet finds it, not WHETHER it
+                # is there; see the module docstring.)
                 "respawn_jitter_seconds": _kbdc.draw_respawn_jitter_seconds(
                     _kbdc.resolve_rate_limit_cooldown_jitter_seconds()
                 ),
