@@ -2354,12 +2354,12 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
-    return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
-    ).fetchall()
+    """Unclaimed rows of one lane, ordered by effective priority (aging).
+
+    The rule lives in ``hermes_cli.kanban_db_lane_order``.
+    """
+    from hermes_cli.kanban_db_lane_order import lane_rows
+    return lane_rows(conn, status)
 
 
 def _any_spawnable_review(
