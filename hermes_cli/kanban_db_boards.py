@@ -100,6 +100,33 @@ def write_board_metadata(
     return meta
 
 
+def _assert_slug_not_near_miss(slug: str) -> None:
+    """Refuse a board slug that is a near-miss of an existing board.
+
+    A typo'd slug is a *new directory* that the sweeps' ``*/kanban.db`` glob
+    picks up like any other board, so the typo becomes a live board nobody
+    meant to create.  The syntax rule (``_BOARD_SLUG_RE``) cannot catch this:
+    ``orthestrator-workflow`` is a perfectly legal slug.  This is the
+    near-miss half of the rule — see :mod:`hermes_cli.kanban_db_slug` for the
+    measured threshold and the structural exclusions.
+
+    Raises ``ValueError`` so every caller (CLI, dashboard, tools) reports it
+    as a clean message instead of a traceback.
+    """
+    from hermes_cli import kanban_db_slug as kbs
+
+    existing = [b["slug"] for b in list_boards()]
+    match = kbs.near_miss_board(slug, existing)
+    if not match:
+        return
+    raise ValueError(
+        f"board slug {slug!r} is a near-miss of the existing board {match!r} "
+        f"— did you mean {match!r}? A board slug must be 1-64 chars, "
+        "lowercase alphanumerics / hyphens / underscores. Pass a different slug "
+        "if this is genuinely a new board."
+    )
+
+
 def create_board(
     slug: str, *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, default_workdir: Optional[str] = None,
@@ -107,6 +134,11 @@ def create_board(
 ) -> dict:
     """Create board dir + DB + metadata (``mkdir -p`` semantics: existing board returns its metadata)."""
     normed = _kb._require_slug(slug)
+    # Validate BEFORE write_board_metadata: that call is what mkdirs the board
+    # dir, and a typo'd dir is exactly what the sweeps then glob.  An existing
+    # board is exempt — re-creating it is the idempotent path, not a new one.
+    if not _kb.board_exists(normed):
+        _assert_slug_not_near_miss(normed)
     # Explicit creation clears any archived tombstone at this slug (left by
     # remove_board(archive=True)) — otherwise _kb.init_db() below would rightly
     # refuse to recreate the archived board's DB (#43243).
