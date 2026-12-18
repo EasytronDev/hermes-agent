@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 
 # Ensure the worktree (not the stale global clone) is first on sys.path.
 _WORKTREE = Path(__file__).resolve().parents[2]
@@ -266,3 +267,32 @@ class TestCliGuard:
         after_slugs = sorted(b["slug"] for b in json.loads(after.stdout))
         assert before_slugs == after_slugs
         assert "orthestrator-workflow" not in after_slugs
+
+
+# ---------------------------------------------------------------------------
+# Dashboard surface
+# ---------------------------------------------------------------------------
+
+
+class TestDashboardGuard:
+    """The dashboard reports the refusal as HTTP 400, not a 500."""
+
+    def test_dashboard_refusal_is_a_clean_400(self, fresh_home):
+        from plugins.kanban.dashboard.plugin_api import CreateBoardBody
+        from plugins.kanban.dashboard.plugin_api import create_board_endpoint
+
+        create_board_endpoint(CreateBoardBody(slug="orchestrator-workflow"))
+        with pytest.raises(HTTPException) as excinfo:
+            create_board_endpoint(CreateBoardBody(slug="orthestrator-workflow"))
+        assert excinfo.value.status_code == 400
+        detail = str(excinfo.value.detail)
+        assert "orthestrator-workflow" in detail
+        assert "orchestrator-workflow" in detail
+
+    def test_dashboard_still_accepts_a_valid_slug(self, fresh_home):
+        from plugins.kanban.dashboard.plugin_api import CreateBoardBody
+        from plugins.kanban.dashboard.plugin_api import create_board_endpoint
+
+        create_board_endpoint(CreateBoardBody(slug="orchestrator-workflow"))
+        result = create_board_endpoint(CreateBoardBody(slug="orchestrator-workflows"))
+        assert result["board"]["slug"] == "orchestrator-workflows"
