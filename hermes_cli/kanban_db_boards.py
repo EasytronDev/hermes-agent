@@ -120,8 +120,8 @@ def _assert_slug_not_near_miss(slug: str) -> None:
     if not match:
         return
     raise ValueError(
-        f"board slug {slug!r} is one character away from the existing board "
-        f"{match!r} — did you mean {match!r}? A board slug must be 1-64 chars, "
+        f"board slug {slug!r} is a near-miss of the existing board {match!r} "
+        f"— did you mean {match!r}? A board slug must be 1-64 chars, "
         "lowercase alphanumerics / hyphens / underscores. Pass a different slug "
         "if this is genuinely a new board."
     )

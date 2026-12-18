@@ -233,6 +233,7 @@ class TestCliGuard:
         return subprocess.run(
             [sys.executable, "-m", "hermes_cli.main", "kanban", *args],
             capture_output=True, text=True, env=env, timeout=180, cwd=str(_WORKTREE),
+            check=False,
         )
 
     def test_cli_refuses_near_miss_with_a_message(self, tmp_path, monkeypatch):
