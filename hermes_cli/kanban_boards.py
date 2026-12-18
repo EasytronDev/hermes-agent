@@ -76,10 +76,15 @@ def _cmd_boards_create(args: argparse.Namespace) -> int:
     if rc:
         return rc
     already = kb.board_exists(normed) and normed != kb.DEFAULT_BOARD
-    meta = kb.create_board(
-        normed, name=args.name, description=args.description, icon=args.icon, color=args.color,
-        default_workdir=args.default_workdir,
-    )
+    try:
+        meta = kb.create_board(
+            normed, name=args.name, description=args.description, icon=args.icon, color=args.color,
+            default_workdir=args.default_workdir,
+        )
+    except ValueError as exc:
+        # A near-miss slug is refused here (the board dir would be globbed by the
+        # sweeps); report it like any other bad argument, not a traceback.
+        return _err(f"kanban boards create: {exc}", 2)
     print(f"Board {meta['slug']!r} {'already exists' if already else 'created'}.\n"
           f"  Display name: {meta.get('name', '')}\n"
           f"  DB path:      {meta['db_path']}")

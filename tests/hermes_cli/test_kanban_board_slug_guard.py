@@ -1,0 +1,267 @@
+"""Tests for the board-slug near-miss guard (``hermes_cli.kanban_db_slug``).
+
+The guard is the *creation-time* half of the typo defence: a syntactically
+legal slug that is one character away from an existing board (``orthestrator-
+workflow`` beside ``orchestrator-workflow``) is refused before the board
+directory is created, because the sweeps glob ``<boards_root>/*/kanban.db``
+and would otherwise pick the typo up like any other board.
+
+Covered here:
+
+* the near-miss rule itself (typos flagged, legitimate extensions not);
+* ``create_board`` refusing a near-miss slug *before* the directory exists;
+* the happy path (a valid slug is accepted, an existing board is idempotent);
+* the CLI surface: a clean message, not a traceback.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+# Ensure the worktree (not the stale global clone) is first on sys.path.
+_WORKTREE = Path(__file__).resolve().parents[2]
+if str(_WORKTREE) not in sys.path:
+    sys.path.insert(0, str(_WORKTREE))
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_boards as kbb
+from hermes_cli import kanban_db_slug as kbs
+
+
+@pytest.fixture
+def fresh_home(tmp_path, monkeypatch):
+    """Isolated HERMES_HOME with no prior kanban state."""
+    home = tmp_path / "hermes_home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    for var in (
+        "HERMES_KANBAN_DB",
+        "HERMES_KANBAN_WORKSPACES_ROOT",
+        "HERMES_KANBAN_HOME",
+        "HERMES_KANBAN_BOARD",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    try:
+        import hermes_constants
+
+        hermes_constants._default_root_cache = None  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    import hermes_cli.kanban_db_connect as kbc
+
+    with kbc._INIT_LOCK:
+        kbc._INITIALIZED_PATHS.clear()
+    yield home
+    with kbc._INIT_LOCK:
+        kbc._INITIALIZED_PATHS.clear()
+
+
+# ---------------------------------------------------------------------------
+# The rule itself
+# ---------------------------------------------------------------------------
+
+
+class TestNearMissRule:
+    """``near_miss_board``: which existing board a new slug resembles."""
+
+    @pytest.mark.parametrize(
+        "typo,canonical",
+        [
+            ("orthestrator-workflow", "orchestrator-workflow"),
+            ("fronted-v2", "frontend-v2"),
+            ("method-improvment", "method-improvement"),
+            ("orchestrator-workflw", "orchestrator-workflow"),
+            ("trading-live-validaton", "trading-live-validation"),
+            ("account-xary", "account-xray"),
+            ("orchestrato-workflow", "orchestrator-workflow"),
+            ("orchestrato-workflw", "orchestrator-workflow"),
+            ("trading-live-validdation", "trading-live-validation"),
+        ],
+    )
+    def test_flags_real_typos(self, typo, canonical):
+        assert kbs.near_miss_board(typo, [canonical]) == canonical
+
+    @pytest.mark.parametrize(
+        "new,existing",
+        [
+            # A prefix-extension is a NEW board, not a typo.
+            ("setup", "setups"),
+            ("setups", "setup"),
+            ("orchestrator-workflows", "orchestrator-workflow"),
+            ("method-improvements", "method-improvement"),
+            ("account-xrays", "account-xray"),
+            # A version bump is a NEW board, not a typo.
+            ("frontend-v3", "frontend-v2"),
+            ("frontend-v2", "frontend-v3"),
+            # The runtime's own ``<slug>-N`` counters.
+            ("default-2", "default-3"),
+            ("default-3", "default-2"),
+            ("default-2", "default"),
+        ],
+    )
+    def test_ignores_legitimate_extensions(self, new, existing):
+        assert kbs.near_miss_board(new, [existing]) is None
+
+    @pytest.mark.parametrize(
+        "new,existing",
+        [
+            # Short names: one character is a large fraction of the name, so
+            # genuinely distinct boards would collide.  The length floor is
+            # what keeps them apart.
+            ("proja", "projb"),
+            ("proj-a", "proj-b"),
+            ("alpha", "beta"),
+            ("alpha", "gamma"),
+            ("projx", "proj-board"),
+            ("worker-own-board", "target-board"),
+        ],
+    )
+    def test_short_names_are_not_near_misses(self, new, existing):
+        assert kbs.near_miss_board(new, [existing]) is None
+
+    @pytest.mark.parametrize(
+        "new",
+        [
+            "brand-new-board",
+            "trading",
+            "my-workflow",
+            "x",
+            "validation",
+            "sprints",
+            "frontend-v4",
+            "method-improvement-v2",
+            "trading-live-validation-backtest",
+        ],
+    )
+    def test_ignores_unrelated_slugs(self, new):
+        existing = [
+            "account-xray",
+            "backtest-sprint",
+            "frontend-v2",
+            "method-improvement",
+            "orchestrator-workflow",
+            "setups",
+            "strategy-processor-sprint",
+            "trading-live-validation",
+        ]
+        assert kbs.near_miss_board(new, existing) is None
+
+    def test_no_candidates_returns_none(self):
+        assert kbs.near_miss_board("anything", []) is None
+
+    def test_empty_slug_returns_none(self):
+        assert kbs.near_miss_board("", ["orchestrator-workflow"]) is None
+
+
+# ---------------------------------------------------------------------------
+# create_board
+# ---------------------------------------------------------------------------
+
+
+class TestCreateBoardGuard:
+    """The guard fires BEFORE the board directory is created."""
+
+    def test_near_miss_slug_is_refused(self, fresh_home):
+        kbb.create_board("orchestrator-workflow")
+        with pytest.raises(ValueError) as excinfo:
+            kbb.create_board("orthestrator-workflow")
+        message = str(excinfo.value)
+        assert "orthestrator-workflow" in message
+        assert "orchestrator-workflow" in message
+
+    def test_refusal_leaves_no_directory(self, fresh_home):
+        """The typo must not become a directory the sweeps would glob."""
+        kbb.create_board("orchestrator-workflow")
+        boards_root = kb.boards_root()
+        with pytest.raises(ValueError):
+            kbb.create_board("orthestrator-workflow")
+        assert not (boards_root / "orthestrator-workflow").exists()
+        assert [b["slug"] for b in kbb.list_boards()] == ["default", "orchestrator-workflow"]
+
+    def test_valid_slug_is_accepted(self, fresh_home):
+        meta = kbb.create_board("brand-new-board")
+        assert meta["slug"] == "brand-new-board"
+        assert kb.board_exists("brand-new-board")
+
+    def test_existing_board_is_idempotent(self, fresh_home):
+        kbb.create_board("orchestrator-workflow")
+        # Re-creating an existing board is the mkdir -p path, not a new one.
+        meta = kbb.create_board("orchestrator-workflow")
+        assert meta["slug"] == "orchestrator-workflow"
+
+    def test_legitimate_extension_is_accepted(self, fresh_home):
+        """``frontend-v3`` beside ``frontend-v2`` must not be blocked."""
+        kbb.create_board("frontend-v2")
+        kbb.create_board("frontend-v3")
+        assert kb.board_exists("frontend-v3")
+
+    def test_prefix_extension_is_accepted(self, fresh_home):
+        kbb.create_board("setup")
+        kbb.create_board("setups")
+        assert kb.board_exists("setups")
+
+
+# ---------------------------------------------------------------------------
+# CLI surface
+# ---------------------------------------------------------------------------
+
+
+class TestCliGuard:
+    """The CLI reports the refusal as a message, not a traceback."""
+
+    def _run(self, tmp_path, monkeypatch, args):
+        env = dict(os.environ)
+        for var in (
+            "HERMES_KANBAN_DB",
+            "HERMES_KANBAN_TASK",
+            "HERMES_KANBAN_BOARD",
+            "HERMES_DELEGATED_CHILD",
+            "HERMES_DELEGATED_CHILD_CONTEXT",
+        ):
+            env.pop(var, None)
+        env["PYTHONPATH"] = str(_WORKTREE)
+        env["HERMES_KANBAN_HOME"] = str(tmp_path / "kanban_home")
+        env["HOME"] = str(tmp_path / "home")
+        (tmp_path / "home").mkdir(exist_ok=True)
+        env["HERMES_HOME"] = str(tmp_path / "home")
+        return subprocess.run(
+            [sys.executable, "-m", "hermes_cli.main", "kanban", *args],
+            capture_output=True, text=True, env=env, timeout=180, cwd=str(_WORKTREE),
+        )
+
+    def test_cli_refuses_near_miss_with_a_message(self, tmp_path, monkeypatch):
+        first = self._run(tmp_path, monkeypatch, ["boards", "create", "orchestrator-workflow"])
+        assert first.returncode == 0, first.stderr
+        second = self._run(tmp_path, monkeypatch, ["boards", "create", "orthestrator-workflow"])
+        assert second.returncode != 0
+        combined = second.stdout + second.stderr
+        assert "Traceback" not in combined
+        assert "orthestrator-workflow" in combined
+        assert "orchestrator-workflow" in combined
+        assert not (tmp_path / "kanban_home" / "kanban" / "boards" / "orthestrator-workflow").exists()
+
+    def test_cli_accepts_a_valid_slug(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, ["boards", "create", "brand-new-board"])
+        assert result.returncode == 0, result.stderr
+        board_dir = tmp_path / "kanban_home" / "kanban" / "boards" / "brand-new-board"
+        assert (board_dir / "board.json").exists()
+        assert (board_dir / "kanban.db").exists()
+
+    def test_cli_list_is_unchanged_by_a_refused_create(self, tmp_path, monkeypatch):
+        """A refused creation must not change what the system sees."""
+        self._run(tmp_path, monkeypatch, ["boards", "create", "orchestrator-workflow"])
+        before = self._run(tmp_path, monkeypatch, ["boards", "list", "--json"])
+        self._run(tmp_path, monkeypatch, ["boards", "create", "orthestrator-workflow"])
+        after = self._run(tmp_path, monkeypatch, ["boards", "list", "--json"])
+        assert before.returncode == 0, before.stderr
+        assert after.returncode == 0, after.stderr
+        before_slugs = sorted(b["slug"] for b in json.loads(before.stdout))
+        after_slugs = sorted(b["slug"] for b in json.loads(after.stdout))
+        assert before_slugs == after_slugs
+        assert "orthestrator-workflow" not in after_slugs
