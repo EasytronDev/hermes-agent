@@ -165,7 +165,9 @@ def _ctx_is_informative(run) -> bool:
     if isinstance(md, str):
         try:
             md = json.loads(md)
-        except Exception:
+        except ValueError:
+            # A malformed metadata string is not content: it carries no
+            # worker_output, so the run is not informative.
             md = {}
     if not isinstance(md, dict):
         return False

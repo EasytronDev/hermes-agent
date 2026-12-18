@@ -96,11 +96,8 @@ def _label_prefix(key: str) -> Optional[str]:
     the ACTIVE language's wording instead of an English guess. The prefix is
     everything before the format placeholder.
     """
-    try:
-        from agent.i18n import t
-        text = t(key)
-    except Exception:
-        return None
+    from agent.i18n import t
+    text = t(key)
     head = text.split("{", 1)[0].strip()
     return head or None
 
@@ -155,7 +152,9 @@ def worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     """
     try:
         raw = _kb.read_worker_log(task_id, tail_bytes=_WORKER_OUTPUT_TAIL_BYTES, board=board)
-    except Exception:
+    except ValueError:
+        # A malformed board slug (kanban_db._normalize_board_slug). The log
+        # cannot be located, so there is nothing to capture.
         return ""
     if not raw:
         return ""
