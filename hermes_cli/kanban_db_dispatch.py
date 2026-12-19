@@ -152,6 +152,11 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    skipped_quota_walled: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, provider)`` deferred because that provider's PLAN is closed
+    (the fleet quota wall). The card is not stuck and not the operator's
+    fault: the wall is shared by every profile on the host, and it lifts by
+    itself once the plan works again — the fleet's probe is what notices."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -2150,6 +2155,38 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
+    # The fleet quota wall: this card's provider's PLAN is closed (the provider
+    # named the remedy: buy credits / upgrade the plan), so the worker would
+    # spend a boot and a provider call against a wall that cannot be passed.
+    # The plan is shared by every profile on the host, so the wall one card
+    # found is the wall every card would find — skip them all. Except for the
+    # ONE probe per interval: that probe is what notices the plan works again
+    # and lifts the wall, so the fleet comes back on its own.
+    # This is NOT a rate limiter and NOT a longer cooldown: those only delay
+    # the queue, while this stops the spend.
+    from hermes_cli import kanban_db_quota_wall as _wall
+    if _wall.read_walls():
+        wall_provider = _wall.profile_provider(assignee)
+        if wall_provider:
+            blocked, is_probe = _wall.wall_decision(wall_provider)
+            if blocked:
+                result.skipped_quota_walled.append((task_id, wall_provider))
+                # One event per card (not per tick), so ``hermes kanban tail``
+                # names the wall instead of leaving the card looking stuck.
+                if not dry_run:
+                    with _kb.write_txn(conn):
+                        last = conn.execute(
+                            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                            "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                        payload = _kb._json_or_null({"provider": wall_provider})
+                        if (last is None or last["kind"] != "skipped_quota_walled"
+                                or last["payload"] != payload):
+                            _kb._append_event(
+                                conn, task_id, "skipped_quota_walled", {"provider": wall_provider})
+                return False
+            if is_probe:
+                # Claim the probe slot: the next card waits for the next interval.
+                _wall.consume_probe(wall_provider)
     guard_release: dict = {}
     guard_reason = check_respawn_guard(conn, task_id, lane=lane, release_detail=guard_release)
     if guard_reason is not None:
