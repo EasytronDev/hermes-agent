@@ -84,7 +84,7 @@ class QuotaWall:
         }
 
     @classmethod
-    def from_dict(cls, provider: str, data: Any) -> Optional["QuotaWall"]:
+    def from_dict(cls, provider: str, data: Any) -> Optional[QuotaWall]:
         """A wall from its stored form; None when the row is unusable."""
         if not isinstance(data, dict):
             return None

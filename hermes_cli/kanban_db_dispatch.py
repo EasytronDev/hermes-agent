@@ -27,9 +27,14 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
-from hermes_cli.kanban_db_dispatch_hermes_argv import _resolve_hermes_argv as _resolve_hermes_argv
+from hermes_cli import kanban_db_dispatch_hermes_argv
 from hermes_cli.kanban_db_dispatch_quota_wall import filter_quota_walled
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+
+# Re-exported for the callers that reach for ``kanban_db_dispatch.<name>``
+# (the repo's own tests among them): the argv resolution moved to its own
+# sibling, and this keeps the old name working.
+_resolve_hermes_argv = kanban_db_dispatch_hermes_argv._resolve_hermes_argv
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task

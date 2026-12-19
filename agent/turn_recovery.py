@@ -701,14 +701,11 @@ def recover_after_classification(
     # The run ends on its FIRST call instead — the wall's cost is paid in calls,
     # and the fleet breaker (hermes_cli.kanban_db_quota_wall) is what keeps the
     # fleet from re-discovering it card by card.
-    from agent.turn_recovery_pool import pool_rotation_allowed
-    recovered_with_pool = False
-    if pool_rotation_allowed(classified):
-        recovered_with_pool, _retry.has_retried_429 = agent._recover_with_credential_pool(
-            status_code=status_code, has_retried_429=_retry.has_retried_429,
-            classified_reason=classified.reason, error_context=_pool_error_context(agent, classified, error_context),
-            billing_unverified=classified.billing_unverified,
-        )
+    from agent.turn_recovery_pool import rotate_pool
+    recovered_with_pool, _retry.has_retried_429 = rotate_pool(
+        agent, classified, _retry, status_code=status_code,
+        error_context=_pool_error_context(agent, classified, error_context),
+    )
     if recovered_with_pool:
         return True, recovered_with_pool
 

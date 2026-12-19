@@ -23,3 +23,29 @@ from typing import Any
 def pool_rotation_allowed(classified: Any) -> bool:
     """False for a closed plan balance: another key cannot buy more plan."""
     return not (getattr(classified, "error_context", None) or {}).get("closed_balance")
+
+
+def rotate_pool(
+    agent: Any,
+    classified: Any,
+    retry: Any,
+    *,
+    status_code: Any,
+    error_context: Any,
+) -> tuple[bool, bool]:
+    """Rotate the credential pool — unless the plan is closed.
+
+    Returns ``(recovered_with_pool, has_retried_429)``, the pair the recovery
+    chain reads. With a closed plan balance the rotation is skipped entirely:
+    every key in the pool sits on the same plan, so the rotation would be one
+    more provider call against a wall no credential can pass.
+    """
+    if not pool_rotation_allowed(classified):
+        return False, False
+    return agent._recover_with_credential_pool(
+        status_code=status_code,
+        has_retried_429=retry.has_retried_429,
+        classified_reason=classified.reason,
+        error_context=error_context,
+        billing_unverified=classified.billing_unverified,
+    )

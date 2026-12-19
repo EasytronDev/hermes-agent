@@ -153,7 +153,7 @@ def test_a_closed_balance_does_not_fall_back_to_another_model():
 def test_a_rate_limit_still_falls_back_when_the_pool_cannot_recover():
     """The control: the fallback chain is still the right move for a throttle."""
     agent, _pool, fallback = _agent()
-    setattr(agent, "_credential_pool", None)
+    agent._credential_pool = None  # type: ignore[attr-defined]
     _route(agent, _classified(PLAIN_BURST_BODY))
     assert fallback.call_count == 1
 
