@@ -696,11 +696,19 @@ def recover_after_classification(
             _vlines(agent, "🔐 Nous paid access verified — refreshed runtime credentials and retrying request...")
             return True, False
 
-    recovered_with_pool, _retry.has_retried_429 = agent._recover_with_credential_pool(
-        status_code=status_code, has_retried_429=_retry.has_retried_429,
-        classified_reason=classified.reason, error_context=_pool_error_context(agent, classified, error_context),
-        billing_unverified=classified.billing_unverified,
-    )
+    # A closed PLAN BALANCE: every key in this pool sits on the same plan, so a
+    # rotation is one more provider call against a wall no credential can pass.
+    # The run ends on its FIRST call instead — the wall's cost is paid in calls,
+    # and the fleet breaker (hermes_cli.kanban_db_quota_wall) is what keeps the
+    # fleet from re-discovering it card by card.
+    if (getattr(classified, "error_context", None) or {}).get("closed_balance"):
+        recovered_with_pool = False
+    else:
+        recovered_with_pool, _retry.has_retried_429 = agent._recover_with_credential_pool(
+            status_code=status_code, has_retried_429=_retry.has_retried_429,
+            classified_reason=classified.reason, error_context=_pool_error_context(agent, classified, error_context),
+            billing_unverified=classified.billing_unverified,
+        )
     if recovered_with_pool:
         return True, recovered_with_pool
 
@@ -1919,6 +1927,13 @@ def route_classified_error(
         (is_rate_limited and _wrapped_output_cap_budget is None)
         or (_is_transport_failure and retry_count >= 2)
     ) and not (getattr(classified, "error_context", None) or {}).get("usage_window")  # never switch models on a plan limit
+    if (getattr(classified, "error_context", None) or {}).get("closed_balance"):
+        # A closed PLAN BALANCE is the plan, not the call: the fallback chain on
+        # the same plan cannot pass the wall either, so a fallback call here is
+        # one more provider call that cannot succeed. The run ends on the FIRST
+        # call — the fleet breaker (hermes_cli.kanban_db_quota_wall) is what
+        # stops the fleet from re-discovering the wall card by card.
+        _should_fallback = False
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an
         # upstream-aggregator 429 — the pool can't help, always fall back.

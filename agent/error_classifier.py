@@ -221,6 +221,22 @@ _USAGE_LIMIT_TRANSIENT_SIGNALS = (
     "wait", "requests remaining", "periodic", "window", "per minute", "per second",
 )
 
+# A CLOSED PLAN BALANCE, not throttling. The provider names the remedy ("buy
+# credits", "upgrade your plan") — that is the plan's balance, and no retry and
+# no start rate can pass it. MiniMax labels the very same 429 body
+# ``rate_limit_error`` (codes 2067/2056) while its message says the balance is
+# gone: the label describes the SYMPTOM, the message names the CAUSE, so the
+# closed-balance reading is taken from the message and wins over the label (and
+# over any transient signal). Matched on the lowercased message text only.
+_CLOSED_BALANCE_PATTERNS = (
+    "buy credits",
+    "purchase credits",
+    "turn on auto consumption",
+    "upgrade your plan",
+    "upgrade your token plan",
+    "upgrade the plan",
+)
+
 # 413 detected from message text (proxies embed the status or re-wrap
 # Anthropic's "request_too_large" type without one).
 _PAYLOAD_TOO_LARGE_PATTERNS = (
@@ -572,6 +588,14 @@ _ABORT_FALLBACK = {"retryable": False, "should_fallback": True}
 _R = FailoverReason
 
 _V_BILLING = _v(_R.billing, retryable=False, **_ROTATE_FALLBACK)
+# A closed PLAN BALANCE (the provider names the remedy: buy credits / upgrade
+# the plan). Not throttling, so the verdict is ``billing``: no retry budget is
+# spent on it. ``closed_balance`` is the extra flag the recovery ladder reads to
+# keep the run from spending a FALLBACK call on it too — the plan is shared, so
+# a same-plan fallback cannot pass the wall either, and every extra call is a
+# call that cannot succeed.
+_V_CLOSED_BALANCE = _v(_R.billing, retryable=False, **_ROTATE_FALLBACK,
+                       error_context={"closed_balance": True})
 _V_RATE_LIMIT = _v(_R.rate_limit, **_ROTATE_FALLBACK)
 _V_AUTH_ROTATE = _v(_R.auth, retryable=False, **_ROTATE_FALLBACK)
 _V_AUTH_FALLBACK = _v(_R.auth, **_ABORT_FALLBACK)
@@ -1068,6 +1092,10 @@ def _by_error_code(c: _Ctx) -> Optional[Verdict]:
 def _by_message(c: _Ctx) -> Optional[Verdict]:
     """Message patterns when no status code settled it; status-less usage
     limits get the same disambiguation as 402."""
+    # Same closed-balance reading as the 429 path, for a body that arrives with
+    # no status at all: the message names the remedy, so it is a closed plan.
+    if any(p in c.msg for p in _CLOSED_BALANCE_PATTERNS):
+        return _V_CLOSED_BALANCE
     head = _first_match(c.msg, _MESSAGE_HEAD_RULES)
     if head is not None:
         return head
@@ -1326,6 +1354,13 @@ def _status_429(c: _Ctx) -> Verdict:
         upstream = _extract_upstream_provider_name(c.body)
         ctx = {"upstream_provider": upstream} if upstream else {}
         return _v(_R.upstream_rate_limit, should_fallback=True, error_context=ctx)
+    # A closed plan balance wins over everything below — over the provider's own
+    # ``rate_limit_error`` auto-label (MiniMax stamps it on the very body that
+    # says "upgrade your plan or buy credits") and over any transient signal.
+    # The label describes the symptom; the message names the cause, and a closed
+    # balance is not a burst: neither a retry nor a faster start rate passes it.
+    if any(p in c.msg for p in _CLOSED_BALANCE_PATTERNS):
+        return _V_CLOSED_BALANCE
     transient = _has_usage_limit_transient_signal(c.msg, c.body, c.headers)
     if not transient and any(p in c.msg for p in _LONG_QUOTA_WINDOW_PATTERNS):
         return _V_BILLING
