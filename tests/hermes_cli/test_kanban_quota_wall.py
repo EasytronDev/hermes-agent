@@ -17,16 +17,31 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 import pytest
 
 
+def _purge_home_modules() -> None:
+    """Forget the modules that cached the real HERMES_HOME."""
+    for mod in list(sys.modules):
+        if mod.startswith("hermes_cli.kanban_db") or mod == "hermes_constants":
+            del sys.modules[mod]
+
+
 @pytest.fixture()
 def wall_env(monkeypatch, tmp_path):
-    """A wall state file of its own, so the test never touches the host's."""
-    path = tmp_path / "provider_quota_walls.json"
-    monkeypatch.setenv("HERMES_KANBAN_QUOTA_WALL_FILE", str(path))
-    return path
+    """The wall state lives under the boards root, which follows HERMES_HOME.
+
+    Pointing HERMES_HOME at a temp tree is what keeps the test off the
+    host's real wall (and keeps the host's fleet out of the test).
+    """
+    home = tmp_path / "hermes"
+    (home / "kanban" / "boards").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+    _purge_home_modules()
+    return home / "kanban" / "boards" / "provider_quota_walls.json"
 
 
 @pytest.fixture()
@@ -48,7 +63,7 @@ def walled_board(monkeypatch, tmp_path):
             f"model:\n  provider: {provider}\n  model: some-model\n", encoding="utf-8"
         )
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setenv("HERMES_KANBAN_QUOTA_WALL_FILE", str(tmp_path / "walls.json"))
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
     # This process may itself be a delegated child (the marker fences
     # everything under its root, and TMPDIR lives there), which would make
     # every board mutation a PermissionError. The test is not a delegate
@@ -60,9 +75,7 @@ def walled_board(monkeypatch, tmp_path):
     # The repo's own dispatch tests purge these modules so the board resolves
     # against the temp HERMES_HOME; the quota-wall module must be re-imported
     # with them (a module-level import would be stale).
-    for mod in list(sys.modules.keys()):
-        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
-            del sys.modules[mod]
+    _purge_home_modules()
     from hermes_cli import kanban_db
     from hermes_cli import kanban_db_dispatch
     from hermes_cli import kanban_db_quota_wall
@@ -222,13 +235,33 @@ def test_the_probe_card_still_goes_through(walled_board):
     from hermes_cli import kanban_db_connect as kbc
     with kbc.connect_closing() as conn:
         kb.create_board(slug="default", name="Test")
-        kb.create_task(conn, title="a", assignee="alpha")
-    wall.open_wall("minimax", now=1000.0, ttl=1800.0, probe_interval=300.0)
-    # Past the probe interval: the card goes through as THE probe.
+        alpha_id = kb.create_task(conn, title="a", assignee="alpha")
+        beta_id = kb.create_task(conn, title="b", assignee="beta")
+    # The probe interval has elapsed, the wall itself is still up.
+    wall.open_wall("minimax", now=time.time() - 400.0, ttl=1800.0, probe_interval=300.0)
     with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, dry_run=True)
-    assert len(res.spawned) == 1
-    assert res.skipped_quota_walled == []
+    spawned_ids = [s[0] for s in res.spawned]
+    assert alpha_id in spawned_ids
+    # The probe claimed the slot: the other card of that provider waits.
+    assert beta_id in spawned_ids  # different provider — unaffected
+    assert [s[0] for s in res.skipped_quota_walled] == []
+
+
+def test_only_one_probe_per_interval_goes_through(walled_board):
+    """One call against the wall per interval — not one per card."""
+    kb, kbd, wall = walled_board
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        alpha_a = kb.create_task(conn, title="a", assignee="alpha")
+        alpha_b = kb.create_task(conn, title="b", assignee="alpha")
+    wall.open_wall("minimax", now=time.time() - 400.0, ttl=1800.0, probe_interval=300.0)
+    with kbc.connect_closing() as conn:
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, dry_run=True)
+    spawned_ids = [s[0] for s in res.spawned]
+    assert len([i for i in spawned_ids if i in (alpha_a, alpha_b)]) == 1
+    assert len(res.skipped_quota_walled) == 1
 
 
 def test_without_a_wall_every_card_runs(walled_board):
@@ -246,8 +279,13 @@ def test_without_a_wall_every_card_runs(walled_board):
 
 
 def test_the_wall_state_file_is_shared_by_the_profiles(walled_board):
-    """One signal for the whole fleet: the file lives outside any profile."""
+    """One signal for the whole fleet: the file lives under the boards root,
+    which every profile and every board shares (the plan is shared)."""
     _kb, _kbd, wall = walled_board
     wall.open_wall("minimax")
-    assert os.path.exists(os.environ["HERMES_KANBAN_QUOTA_WALL_FILE"])
     assert wall.read_walls()
+    path = wall.wall_state_path()
+    assert path.exists()
+    assert path.parent == wall._shared_boards_root()
+    assert path.name == "provider_quota_walls.json"
+    assert os.path.exists(path)

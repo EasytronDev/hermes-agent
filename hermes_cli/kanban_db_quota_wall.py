@@ -103,34 +103,25 @@ class QuotaWall:
 def _shared_boards_root() -> Path:
     """The boards root: shared by every profile AND every board on the host.
 
-    Derived from the board DB path so the worker and the dispatcher agree
-    without depending on ``HERMES_KANBAN_HOME`` (which is not exported to
-    every worker). A named board's directory carries ``board.json`` and its
-    parent is the root; the default board's DB sits directly in the root.
+    ``hermes_cli.kanban_db.boards_root()`` is the canonical answer — the
+    kanban home is shared across profiles BY DESIGN, and a per-profile wall
+    would fork the fleet's knowledge of the plan (which is shared). The
+    fallback keeps the module usable when the DB layer cannot be imported.
     """
-    db = os.environ.get("HERMES_KANBAN_DB", "").strip()
-    if db:
-        board_dir = Path(db).expanduser().parent
-        if (board_dir / "board.json").exists():
-            return board_dir.parent
-        return board_dir
     try:
         from hermes_cli.kanban_db import boards_root
         return boards_root()
-    except Exception:
-        return Path.home() / ".hermes" / "kanban" / "boards"
+    except (ImportError, AttributeError, OSError):
+        from hermes_constants import get_default_hermes_root
+        return get_default_hermes_root() / "kanban" / "boards"
 
 
 def wall_state_path() -> Path:
     """Where the fleet's wall state lives.
 
-    ``HERMES_KANBAN_QUOTA_WALL_FILE`` overrides it (tests, and a host that
-    wants the state somewhere else); otherwise it is the boards root, which
-    every profile and board shares.
+    The boards root, which every profile and every board on the host shares:
+    the plan is shared, so the wall has to be too.
     """
-    override = os.environ.get("HERMES_KANBAN_QUOTA_WALL_FILE", "").strip()
-    if override:
-        return Path(override).expanduser()
     return _shared_boards_root() / WALL_STATE_FILENAME
 
 
@@ -151,7 +142,7 @@ def _write_state(state: dict[str, dict[str, Any]]) -> None:
 def read_walls() -> dict[str, QuotaWall]:
     """Every wall currently recorded; ``{}`` when the file is absent or torn."""
     try:
-        raw = json.loads(wall_state_path().read_text(encoding="utf-8"))
+        raw = json.loads(wall_state_path().read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     if not isinstance(raw, dict):
@@ -276,7 +267,7 @@ def profile_provider(profile: str) -> Optional[str]:
     try:
         from hermes_cli.profiles import get_profile_dir
         config = Path(get_profile_dir(name)) / "config.yaml"
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError):
         return None
     return _provider_from_config(config)
 
@@ -297,12 +288,9 @@ def note_worker_outcome(provider: str, result: Any) -> None:
     """
     try:
         from agent.kanban_turn_recovery import kanban_task_id
-    except Exception:
+    except ImportError:
         return
-    try:
-        if kanban_task_id() is None:
-            return
-    except Exception:
+    if kanban_task_id() is None:
         return
     name = (provider or "").strip()
     if not name:
@@ -324,7 +312,7 @@ def _provider_from_config(config: Path) -> Optional[str]:
     with a construct the YAML parser would choke on.
     """
     try:
-        text = config.read_text(encoding="utf-8", errors="replace")
+        text = config.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return None
     in_model = False
