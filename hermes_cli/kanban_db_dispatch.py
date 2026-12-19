@@ -2768,7 +2768,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     profile_arg = normalize_profile_name(task.assignee)
 
     from agent.secret_scope import is_multiplex_active
-    from tools.environments.local import _is_routed_home, build_subprocess_env, strip_launch_profile_env
+    from tools.environments.local import _is_routed_home, build_subprocess_env
+
+    from hermes_cli.kanban_db_write_policy import apply_profile_home_env
 
     try:
         profile_home = resolve_profile_env(profile_arg)
@@ -2802,10 +2804,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # profile root because `hermes -p` applies its override before
     # hermes_constants is imported.
     if profile_home:
-        env["HERMES_HOME"] = profile_home
-        # A multiplexer dispatching for another profile must not hand it the launch
-        # profile's .env settings / TERMINAL_* policy — a standalone dispatcher never would.
-        strip_launch_profile_env(env, profile_home)
+        apply_profile_home_env(env, profile_home, workspace=workspace, board=board, task_id=task.id)
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id

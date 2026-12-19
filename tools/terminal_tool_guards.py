@@ -381,3 +381,26 @@ def locked_skill_block(*, command: str, cwd: str, workdir: Optional[str], sessio
         return None
     logger.warning("Blocked write to a locked skill (command: %s)", _safe_command_preview(command))
     return _blocked_json(f"Blocked: {reason}", "blocked")
+
+
+def write_safe_root_block(*, command: str, cwd: str, workdir: Optional[str],
+                          session_key: str) -> Optional[str]:
+    """Refuse commands that write outside the profile's write-safe roots.
+
+    The file tools honour HERMES_WRITE_SAFE_ROOT; the terminal did not, so ``echo x >
+    <repo>/f`` slipped through and the agent could write into the product checkout. The roots
+    travel in HERMES_PROFILE_WRITE_SAFE_ROOT, injected per profile by the dispatcher
+    (hermes_cli/kanban_db_write_policy); a profile that declares none keeps today's
+    behaviour. Local backend only: a remote or container backend writes inside its own
+    filesystem, not this profile's. Returns the JSON error string when blocked.
+    """
+    from tools.terminal_tool import _resolve_command_cwd
+    from tools.write_safe_root import safe_root_refusal
+
+    guard_cwd = _resolve_command_cwd(workdir=workdir, default_cwd=cwd, session_key=session_key)
+    reason = safe_root_refusal(command, guard_cwd)
+    if reason is None:
+        return None
+    logger.warning("Blocked write outside the profile's write-safe root (command: %s)",
+                   _safe_command_preview(command))
+    return _blocked_json(f"BLOCKED: {reason}", "blocked")
