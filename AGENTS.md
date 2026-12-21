@@ -111,6 +111,11 @@ Every former god file is a **facade** (public entry points + the names other pac
 
 - **No defensive clutter:** no wrappers or `try/except: pass` around code that cannot fail, no flags
   nobody sets, no dead code wired in without E2E proof. Comments keep the WHY, cut the WHAT.
+- **A command never reads and writes the same file:** a reader that takes the path as an
+  argument (`grep FILE`) trails the writer's cursor and never reaches EOF — the loop is
+  infinite; a reader that takes it as an fd (`grep < FILE`) has its own offset and is safe.
+- **A producer with no size cap cannot clear its own trigger:** every unbounded writer needs a
+  bound and an alarm, or it grows past the guard that was supposed to stop it.
 - **Never infer process identity from argv substrings;** use
   `gateway.status.looks_like_gateway_command_line` / `hermes_cli.update_cmd._hermes_holder_subcommand`
   (HX003; details `hermes_cli/AGENTS.md`).
