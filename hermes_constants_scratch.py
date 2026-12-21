@@ -21,6 +21,7 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import hermes_constants_scratch_guard as guard
 import hermes_constants_scratch_stuck as stuck
 
 logger = logging.getLogger(__name__)
@@ -415,15 +416,26 @@ def release_git_worktrees(repos: set[str]) -> None:
 
 def prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], log_file: Path | None = None,
+    *, max_entry_bytes: int | None = None, disk_alert_percent: float | None = None,
 ) -> int:
     """Delete top-level entries of *root* with no write anywhere in their subtree for
     *max_idle_hours*, reaping processes and worktree registrations rooted in them first.
     Each removal, each signalled process and each entry rescued mid-prune (touched
     again after selection) is recorded in *log_file*. Returns the count actually
-    removed."""
+    removed.
+
+    The idle rule alone cannot see a runaway: a file that is still being written has a fresh
+    mtime, so it is "active" and survives every pass. Three guards close that gap
+    (``hermes_constants_scratch_guard``): the orphans of dead worker sessions are reaped first,
+    an entry above *max_entry_bytes* is removed whatever its mtime says, and the volume the
+    scratch lives on is measured against *disk_alert_percent*. The verdict of the pass is
+    written next to *log_file* (``scratch-guard.json``).
+    """
     audit = _open_prune_log(log_file)
     try:
-        return _prune_idle_entries(root, max_idle_hours, skip_names, audit)
+        return _prune_idle_entries(root, max_idle_hours, skip_names, audit,
+                                   max_entry_bytes=max_entry_bytes,
+                                   disk_alert_percent=disk_alert_percent)
     finally:
         if audit is not logger:
             for handler in audit.handlers:
@@ -432,6 +444,7 @@ def prune_idle_entries(
 
 def _prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], audit: logging.Logger,
+    *, max_entry_bytes: int | None = None, disk_alert_percent: float | None = None,
 ) -> int:
     cutoff = time.time() - max_idle_hours * 3600
     # Entries already known to hold files this user cannot read or delete are skipped before
@@ -441,15 +454,18 @@ def _prune_idle_entries(
         entries = [e for e in root.iterdir() if e.name not in skip_names]
     except OSError:
         return 0
-    doomed = []
-    for e in entries:
-        state, denied_dir = _scan_subtree(e, cutoff)
-        if state == _IDLE:
-            doomed.append(e)
-        elif denied_dir is not None and stuck.tracking_supported():
-            # A dir this user may not list (root-owned 0700) fails every idle scan: kept
-            # (fail-closed) as before, but reported once and no longer re-scanned hourly.
-            stuck.record(root, e, [denied_dir], audit)
+    # The writers first: the runaway that filled a terabyte was held open by a process whose
+    # owner (the worker session) had already died, and a deleted file that is still open keeps
+    # its blocks. Killing the writer is what makes the size guard effective.
+    reaped = guard.reap_worker_orphans(root, audit=audit)
+    doomed, kept, reported = _classify_entries(root, entries, cutoff, audit)
+    cap = guard.max_entry_bytes() if max_entry_bytes is None else int(max_entry_bytes)
+    scan = guard.scan_sizes(kept, cap)
+    removed = _remove_oversize_files(scan, audit)
+    # An entry whose hog was one big file is under the cap again and keeps its small siblings;
+    # an entry still over the cap is the entry itself, and it goes whatever its mtime says.
+    forced = _still_oversize(scan, cap)
+    doomed.extend(forced)
     # Runs even with nothing to delete: orphans whose cwd was removed by an earlier pass
     # (or by hand) are found by the deleted-cwd rule, not by membership in ``doomed``.
     try:
@@ -460,9 +476,10 @@ def _prune_idle_entries(
                    type(exc).__name__, str(exc))
         return 0
     if not doomed:
-        return 0
+        _record_guard_state(root, scan, forced, reaped, reported, disk_alert_percent, audit)
+        return removed
     repos: set[str] = set()
-    removed = 0
+    entries_removed = 0
     for entry in doomed:
         # Worktree scan first: a registration whose tree an earlier pass (or hand)
         # removed is stale even in a rescued entry, and the re-check below sits as
@@ -482,31 +499,35 @@ def _prune_idle_entries(
         # the re-check and rmtree reopens the window for a write landing during that
         # walk to be destroyed (review F6 on #139850).
         size = _tree_bytes(entry)
-        state = subtree_touch_state(entry, cutoff)
-        if state != _IDLE:
-            # Only a missing path is a vanish: a stat that raises PermissionError means
-            # the entry is there but unreadable, and reporting it as vanished would be
-            # the same invented reason the audit exists to prevent.
-            try:
-                os.lstat(entry)
-                entry_gone = False
-            except FileNotFoundError:
-                entry_gone = True
-            except OSError:
-                entry_gone = False
-            if entry_gone:
-                audit.info("scratch prune: entry %r vanished since selection", os.fspath(entry))
-            elif state == _TOUCHED:
-                audit.info(
-                    "scratch prune: rescued %r — touched since selection, kept",
-                    os.fspath(entry),
-                )
-            else:
-                audit.info(
-                    "scratch prune: kept %r — activity re-scan failed, left untouched",
-                    os.fspath(entry),
-                )
-            continue
+        # An oversize entry is removed whatever the re-check says: its size is the
+        # verdict, and the idle rule cannot express it. The re-check still runs for the
+        # idle entries, which is where a fresh write belongs.
+        if entry not in forced:
+            state = subtree_touch_state(entry, cutoff)
+            if state != _IDLE:
+                # Only a missing path is a vanish: a stat that raises PermissionError means
+                # the entry is there but unreadable, and reporting it as vanished would be
+                # the same invented reason the audit exists to prevent.
+                try:
+                    os.lstat(entry)
+                    entry_gone = False
+                except FileNotFoundError:
+                    entry_gone = True
+                except OSError:
+                    entry_gone = False
+                if entry_gone:
+                    audit.info("scratch prune: entry %r vanished since selection", os.fspath(entry))
+                elif state == _TOUCHED:
+                    audit.info(
+                        "scratch prune: rescued %r — touched since selection, kept",
+                        os.fspath(entry),
+                    )
+                else:
+                    audit.info(
+                        "scratch prune: kept %r — activity re-scan failed, left untouched",
+                        os.fspath(entry),
+                    )
+                continue
         denied: list[str] = []
         try:
             if entry.is_dir() and not entry.is_symlink():
@@ -533,7 +554,107 @@ def _prune_idle_entries(
         except OSError:
             audit.info("scratch prune: could not confirm removal of %r", os.fspath(entry))
             continue
-        audit.info("scratch prune: removed %r (%d bytes)", os.fspath(entry), size)
-        removed += 1
+        if entry in forced:
+            audit.info("scratch guard: removed oversize entry %r (%d bytes)", os.fspath(entry), size)
+        else:
+            audit.info("scratch prune: removed %r (%d bytes)", os.fspath(entry), size)
+        entries_removed += 1
     release_git_worktrees(repos)
+    _record_guard_state(root, scan, forced, reaped, reported, disk_alert_percent, audit)
+    return entries_removed + removed
+
+
+def _classify_entries(
+    root: Path, entries: list[Path], cutoff: float, audit: logging.Logger,
+) -> tuple[list[Path], list[Path], set[Path]]:
+    """``(idle entries to remove, entries to keep, entries already reported as unreadable)``.
+
+    The third list is the entries whose scan failed on a directory this user may not list: the
+    stuck tracker has already said so, with the remedy, so the size guard must not say it again.
+    """
+    doomed: list[Path] = []
+    kept: list[Path] = []
+    reported: set[Path] = set()
+    for entry in entries:
+        state, denied_dir = _scan_subtree(entry, cutoff)
+        if state == _IDLE:
+            doomed.append(entry)
+            continue
+        kept.append(entry)
+        if denied_dir is not None and stuck.tracking_supported():
+            # A dir this user may not list (root-owned 0700) fails every idle scan: kept
+            # (fail-closed) as before, but reported once and no longer re-scanned hourly.
+            stuck.record(root, entry, [denied_dir], audit)
+            reported.add(entry)
+    return doomed, kept, reported
+
+
+def _remove_oversize_files(scan: guard.SizeScan, audit: logging.Logger) -> int:
+    """Delete the files above the cap; returns how many were removed.
+
+    The hogs go first and on their own: a file above the cap is the runaway shape (one
+    producer, one file, no bound), and removing it frees the blocks even when its parent
+    entry holds other work worth keeping.
+    """
+    removed = 0
+    for path, size in scan.oversize_files:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            audit.info("scratch guard: could not remove oversize file %r: %s", os.fspath(path), exc)
+            continue
+        audit.info("scratch guard: removed oversize file %r (%d bytes)", os.fspath(path), size)
+        removed += 1
     return removed
+
+
+def _still_oversize(scan: guard.SizeScan, cap: int) -> list[Path]:
+    """The entries still above the cap once their oversize files are gone.
+
+    An entry whose hog was one big file is under the cap again and keeps its small siblings;
+    an entry over the cap with no single big file is the entry itself, and it goes.
+    """
+    remaining = {path: total for path, total in scan.entry_totals}
+    for hog, size in scan.oversize_files:
+        for entry in list(remaining):
+            if _under(os.fspath(hog), os.fspath(entry)):
+                remaining[entry] = remaining[entry] - size
+                break
+    return [entry for entry, total in remaining.items() if total > cap]
+
+
+def _record_guard_state(
+    root: Path, scan: guard.SizeScan, forced: list[Path], reaped: list[guard.ReapedOrphan],
+    reported: set[Path], disk_alert_percent: float | None, audit: logging.Logger,
+) -> None:
+    """Write the verdict of this pass, and say the alarms out loud.
+
+    Fail closed: an entry whose size could not be read, or a volume that could not be
+    measured, is an ALARM — "I could not read it" is never reported as "OK".
+    """
+    disk = guard.disk_state(root, disk_alert_percent)
+    percent = guard.disk_used_percent(root)
+    size_state = guard.OK if scan.ok and not forced else guard.ALERT
+    for path in scan.unmeasurable:
+        if path in reported:
+            continue  # the stuck tracker already named it, with the remedy
+        audit.info("scratch guard: could not measure %r — size unknown, alarm", os.fspath(path))
+    for path, size in scan.oversize_entries:
+        audit.info("scratch guard: oversize entry %r (%d bytes) — alarm", os.fspath(path), size)
+    if disk == guard.ALERT:
+        audit.info("scratch guard: scratch volume at %.1f%% used — alarm", percent or 0.0)
+    elif disk == guard.UNKNOWN:
+        audit.info("scratch guard: scratch volume usage unknown — alarm")
+    state = guard.GuardState(
+        size=size_state,
+        disk=disk,
+        disk_used_percent=percent,
+        oversize_files=tuple(os.fspath(p) for p, _size in scan.oversize_files),
+        oversize_entries=tuple(os.fspath(p) for p, _size in scan.oversize_entries),
+        unmeasurable=tuple(os.fspath(p) for p in scan.unmeasurable),
+        reaped_orphans=tuple(r.pid for r in reaped),
+        measured_at=time.time(),
+    )
+    guard.write_guard_state(state, guard.guard_state_file(root))
