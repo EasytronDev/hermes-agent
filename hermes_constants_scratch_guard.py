@@ -253,9 +253,7 @@ def _scratch_descriptor(proc, root_real: str) -> str | None:
     except Exception:  # health: allow BLE001 -- psutil raises its own hierarchy; an unreadable proc is not a candidate
         return None
     for handle in opened:
-        path = handle.path
-        if path.endswith(" (deleted)"):
-            path = path[: -len(" (deleted)")]
+        path = handle.path.removesuffix(" (deleted)")
         if path.startswith("/") and _under(path, root_real):
             return path
     return None
@@ -271,7 +269,7 @@ def _own_descendants_holding(proc, root_real: str) -> list[tuple[Any, str]]:
         children = proc.children(recursive=True)
     except Exception:  # health: allow BLE001 -- psutil raises its own hierarchy; an unreadable tree is not expanded
         return []
-    found: list[tuple[psutil.Process, str]] = []
+    found: list[tuple[Any, str]] = []
     for child in children:
         evidence = _scratch_descriptor(child, root_real)
         if evidence is not None:
