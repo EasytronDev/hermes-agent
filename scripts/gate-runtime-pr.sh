@@ -500,7 +500,7 @@ for r in rows:
         -H "Content-Type: application/json" \
         -d "$(printf '%s' "$COMMENT_BODY" | /usr/local/bin/python3 -c '
 import json,sys
-print(json.dumps({"body":sys.argv[1]}))
+print(json.dumps({"body":sys.stdin.read()}))
 ')" \
         "https://api.github.com/repos/${STATUS_REPO}/issues/${PR}/comments" \
         >/dev/null 2>&1; then
