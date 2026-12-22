@@ -273,3 +273,43 @@ def test_capture_respects_the_context_budget(kanban_home):
 def test_capture_survives_a_missing_log(kanban_home):
     """A missing log is not an error: the capture returns empty."""
     assert cap.worker_final_output("t_does_not_exist", board="nope") == ""
+
+
+def test_capture_never_raises_when_the_log_cannot_be_read(kanban_home, monkeypatch):
+    """The capture's contract is "never raises" — and the log read can fail hard.
+
+    ``read_worker_log`` resolves the log path BEFORE its own ``try`` block, so
+    its ``except OSError`` covers only the read. The resolution reaches
+    ``Path.home()``, which raises ``RuntimeError`` when HOME is unset and the
+    uid has no /etc/passwd entry — an exception that is neither OSError nor
+    ValueError.
+
+    The capture runs inside ``_classify_dead_worker``, inside the reclaim
+    sweep's ``write_txn``: an escaping exception aborts the whole sweep and
+    leaves dead cards 'running'. So the capture must swallow it.
+    """
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(kb, "read_worker_log", _boom)
+
+    assert cap.worker_final_output("t_raises", board="b1") == ""
+
+
+def test_capture_never_raises_when_the_home_is_unresolvable(kanban_home, monkeypatch):
+    """The real chain: an unresolvable home makes the log path resolution raise.
+
+    This exercises the production path (no monkeypatch of ``read_worker_log``):
+    ``read_worker_log`` -> ``worker_log_path`` -> ``worker_logs_dir`` ->
+    ``board_dir`` -> ``boards_root`` -> ``kanban_home`` ->
+    ``get_default_hermes_root`` -> ``Path.home()``.
+    """
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", staticmethod(_raise_no_home))
+
+    assert cap.worker_final_output("t_no_home", board="b1") == ""
+
+
+def _raise_no_home() -> Path:
+    raise RuntimeError("Could not determine home directory.")

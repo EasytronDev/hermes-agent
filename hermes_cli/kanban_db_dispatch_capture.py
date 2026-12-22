@@ -152,8 +152,10 @@ def worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     """
     try:
         raw = _kb.read_worker_log(task_id, tail_bytes=_WORKER_OUTPUT_TAIL_BYTES, board=board)
-    except ValueError:
-        # A malformed board slug (kanban_db._normalize_board_slug). The log
+    except Exception:  # health: allow BLE001 -- the capture is a diagnostic; it must never abort the crash sweep
+        # read_worker_log resolves the log path BEFORE its own try block, so a
+        # broken home (RuntimeError from Path.home()) escapes its OSError
+        # guard. A malformed board slug is ValueError. Either way the log
         # cannot be located, so there is nothing to capture.
         return ""
     if not raw:
