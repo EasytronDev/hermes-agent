@@ -8,8 +8,11 @@ A profile opts into a write policy in its ``config.yaml``::
 The dispatcher resolves the declared roots for the worker it is about to spawn and injects
 them into the worker's environment:
 
-* ``HERMES_PROFILE_WRITE_SAFE_ROOT`` — the terminal guard's channel (``tools/write_safe_root``);
-* ``HERMES_WRITE_SAFE_ROOT`` — the file tools' channel (``agent/file_safety``).
+* ``HERMES_PROFILE_WRITE_SAFE_ROOT`` — the terminal guard's channel (``tools/write_safe_root``).
+
+The file tools' channel (``HERMES_WRITE_SAFE_ROOT``) is **not** touched here: it narrows the
+file tools too, and that belongs to the profile-configuration card (``t_62dd166b``). This
+card closes the terminal only, so the file tools keep today's behaviour in both directions.
 
 A profile that declares no policy injects nothing: the worker keeps today's behaviour, and
 the terminal guard stays disarmed.
@@ -31,6 +34,11 @@ def apply_profile_home_env(env: dict[str, str], profile_home: str, *, workspace:
     ``HERMES_HOME`` is set so the worker reads the profile-scoped ``config.yaml``: without it
     the child's ``get_hermes_home()`` falls back to the DEFAULT profile root because
     ``hermes -p`` applies its override before ``hermes_constants`` is imported.
+
+    The declared root is resolved for THIS worker: the board comes from the workspace the
+    dispatcher is spawning into when it did not name one itself, so the policy arms on
+    every spawn path (``hermes kanban dispatch`` and the daemon loop both pass
+    ``board=None``).
     """
     env["HERMES_HOME"] = profile_home
     # A multiplexer dispatching for another profile must not hand it the launch
@@ -45,6 +53,4 @@ def apply_profile_home_env(env: dict[str, str], profile_home: str, *, workspace:
                                 task=task_id)
     if not roots:
         return
-    joined = os.pathsep.join(roots)
-    env[PROFILE_ROOTS_ENV] = joined
-    env["HERMES_WRITE_SAFE_ROOT"] = joined
+    env[PROFILE_ROOTS_ENV] = os.pathsep.join(roots)
