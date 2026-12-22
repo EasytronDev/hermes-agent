@@ -207,7 +207,7 @@ record() { # record <status> <lane> <detail>
     fail) CHECKS_FAILED=$((CHECKS_FAILED+1)) ;;
     skip) CHECKS_SKIPPED=$((CHECKS_SKIPPED+1)) ;;
   esac
-  LANE_SUMMARY="${LANE_SUMMARY}${lane}=${st} (${detail})\n"
+  LANE_SUMMARY="${LANE_SUMMARY}${lane}=${st} (${detail})"$'\n'
   printf '[gate] %-8s %s — %s\n' "$st" "$lane" "$detail"
 }
 
