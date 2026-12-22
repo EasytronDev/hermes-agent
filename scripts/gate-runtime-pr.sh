@@ -87,8 +87,12 @@ export GATE_LIVE_VENV="$LIVE_VENV"
 # ── 1. resolve the PR ────────────────────────────────────────────────────────
 GH_API() {
   # The PAT lives in the environment; the token never appears in a command line.
+  # "$@" and NOT "$1": this helper is used both to READ (a bare URL) and to
+  # WRITE (a method, headers and a body). Passing only "$1" silently DROPS
+  # "-X POST", the Content-Type header and the JSON body, so a write turns
+  # into a malformed request that fails for the wrong reason.
   curl -sS -H "Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}" \
-       -H "Accept: application/vnd.github+json" "$1"
+       -H "Accept: application/vnd.github+json" "$@"
 }
 
 PR_JSON="$(GH_API "https://api.github.com/repos/${REPO}/pulls/${PR}")" \
