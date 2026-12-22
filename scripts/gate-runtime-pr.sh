@@ -91,7 +91,15 @@ GH_API() {
   # WRITE (a method, headers and a body). Passing only "$1" silently DROPS
   # "-X POST", the Content-Type header and the JSON body, so a write turns
   # into a malformed request that fails for the wrong reason.
-  curl -sS -H "Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}" \
+  #
+  # --fail-with-body is LOAD-BEARING: without it curl exits 0 on an HTTP 4xx
+  # and the caller reads a REFUSED request as a SUCCESS. MEASURED on this
+  # host: POST /statuses/<sha> answers 403 ("Resource not accessible by
+  # personal access token" — the PAT has no `statuses:write` scope), and
+  # without --fail-with-body curl still exits 0. A gate that believed that
+  # would publish a verdict it never published.
+  curl -sS --fail-with-body \
+       -H "Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}" \
        -H "Accept: application/vnd.github+json" "$@"
 }
 
