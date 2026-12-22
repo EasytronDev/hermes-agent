@@ -98,3 +98,41 @@ def test_the_verbs_that_escaped_the_deny_rules_are_blocked(roots, command):
 def test_reading_inline_code_outside_the_roots_is_allowed(roots):
     workspace, repo = roots
     assert _blocked(f"python3 -c \"print(open('{repo}/x.py').read())\"", workspace) is None
+
+
+@pytest.mark.parametrize("command", [
+    "dd if=/etc/hostname of={repo}/x.bin",
+    "npm install --prefix {repo}",
+    "make -C {repo}",
+    "curl -o {repo}/x.txt http://example.com",
+])
+def test_the_verbs_that_name_their_target_with_an_option_are_blocked(roots, command):
+    """npm/make/dd/curl do not take their write target as a path OPERAND, so the operand
+    tables miss them: each names its own target (``--prefix``, ``-C``, ``of=``, ``-o``)."""
+    workspace, repo = roots
+    assert _blocked(command.format(repo=repo), workspace) is not None
+
+
+@pytest.mark.parametrize("command", [
+    "curl -o - http://example.com",
+    "curl -o /dev/null http://example.com",
+    "npm view react",
+    "make -n",
+])
+def test_the_read_only_forms_of_those_verbs_are_allowed(roots, command):
+    """The verb is known but the command does not write a file: stdout, a device, a
+    read-only subcommand, a dry run."""
+    workspace, _ = roots
+    assert _blocked(command, workspace) is None
+
+
+def test_the_worker_is_never_locked_out_of_its_own_workspace(roots, monkeypatch):
+    """A worker locked out of its own workspace is a functional break, not a policy: the
+    declared root IS this workspace, so a root that failed to resolve must not lock the
+    worker out of the place it works in."""
+    workspace, repo = roots
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "a-board-that-is-not-this-one")
+    assert _blocked(f"echo x > {workspace}/own.txt", workspace) is None
+    # the product checkout is still refused
+    assert _blocked(f"echo x > {repo}/x.txt", workspace) is not None
