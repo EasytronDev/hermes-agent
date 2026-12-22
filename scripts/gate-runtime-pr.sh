@@ -477,7 +477,37 @@ print(json.dumps({"state":sys.argv[1],"context":sys.argv[2],"description":sys.ar
       >/dev/null 2>&1; then
     log "status published"
   else
-    log "WARNING: could not publish the status (the verdict above still stands)"
+    # The commit-status endpoint needs the `statuses:write` scope. A PAT that
+    # can open a PR but not write a status gets 403 there ("Resource not
+    # accessible by personal access token"), while the PR-comment endpoint
+    # works. The verdict must reach the PR either way, so fall back to a
+    # comment and say which surface carried it.
+    log "the commit status was refused (it needs the statuses:write scope); falling back to a PR comment"
+    COMMENT_BODY="$(printf '%s\n' "$LANE_SUMMARY" | sed '/^$/d' | /usr/local/bin/python3 -c '
+import sys
+rows = [l.rstrip("\n") for l in sys.stdin if l.strip()]
+if not rows:
+    sys.exit(0)
+print("**gate-local** — verdict: **%s** (%d check(s) ran)." % (sys.argv[1], len(rows)))
+print()
+print("| lane | detail |")
+print("|---|---|")
+for r in rows:
+    lane, _, detail = r.partition("=")
+    print("| `%s` | %s |" % (lane, detail.replace("|", "\\|")))
+' "$VERDICT")"
+    if GH_API -X POST \
+        -H "Content-Type: application/json" \
+        -d "$(printf '%s' "$COMMENT_BODY" | /usr/local/bin/python3 -c '
+import json,sys
+print(json.dumps({"body":sys.argv[1]}))
+')" \
+        "https://api.github.com/repos/${STATUS_REPO}/issues/${PR}/comments" \
+        >/dev/null 2>&1; then
+      log "verdict published as a PR comment (context: ${STATUS_CONTEXT})"
+    else
+      log "WARNING: could not publish the verdict to the PR (the verdict above still stands)"
+    fi
   fi
 fi
 
