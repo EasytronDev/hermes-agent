@@ -27,6 +27,13 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from hermes_cli.kanban_db_dispatch_caps import (
+    _connection_db_path,
+    configured_max_in_progress,
+    count_running_other_boards,
+    count_running_tasks,
+    count_running_tasks_other_boards,
+)
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
 if TYPE_CHECKING:
@@ -1934,6 +1941,10 @@ def derive_default_max_in_progress(sample: Optional[Mapping[str, Any]] = None) -
     ``clamp(MemTotal / MEMORY_GUARD_MB_PER_WORKER, FLOOR, CEILING)``. Returns
     ``None`` (no cap) when total memory is unknown, so macOS/Windows dev
     machines are unaffected.
+
+    Stays in the facade: it reads ``_system_memory_sample``, which the
+    conftest and the tests patch on THIS module — a sibling that read the
+    defining module would silently miss that patch (see root AGENTS.md).
     """
     if sample is None:
         sample = _system_memory_sample()
@@ -1952,151 +1963,6 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     if configured is not None:
         return configured
     return derive_default_max_in_progress()
-
-
-def configured_max_in_progress() -> Optional[int]:
-    """Read ``kanban.max_in_progress`` from config, or None when unset/invalid.
-
-    Shared so every dispatch entry point agrees on "explicitly configured": a
-    positive integer wins, anything else falls through to the derived default.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly() or {}).get("kanban", {}).get("max_in_progress")
-    except Exception:
-        return None
-    if raw is None:
-        return None
-    try:
-        ival = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return ival if ival >= 1 else None
-
-
-def count_running_tasks(conn: sqlite3.Connection) -> int:
-    """Number of tasks in ``status='running'``.
-
-    Used by the multi-board sweep to count OTHER boards' workers against the
-    host-level budget — the memory-derived cap bounds the machine, not the
-    board. Fails open to 0 so a broken board doesn't brick dispatch on healthy ones.
-    """
-    try:
-        return int(
-            conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
-        )
-    except Exception:
-        return 0
-
-
-def _connection_db_path(conn: sqlite3.Connection) -> Optional[str]:
-    """Resolved path of the DB file ``conn`` is actually reading.
-
-    The cross-board walk must exclude the DB the local rows came from, or the
-    current board is counted twice (once locally, once as "another board").
-    Re-deriving that path from ``board=`` can disagree with the live
-    connection — an explicit ``db_path``, a scoped ``--board`` override, or a
-    board whose slug was renamed mid-tick. ``PRAGMA database_list`` reports
-    the file the connection really has open. ``None`` when it cannot (an
-    in-memory DB, or a closed connection) — the caller then falls back to the
-    slug-derived path.
-    """
-    try:
-        rows = conn.execute("PRAGMA database_list").fetchall()
-    except Exception:
-        return None
-    for row in rows:
-        # (seq, name, file) — 'main' is the connection's primary database.
-        try:
-            name, file = row[1], row[2]
-        except Exception:
-            continue
-        if name == "main" and file:
-            try:
-                return str(Path(file).expanduser().resolve())
-            except Exception:
-                return None
-    return None
-
-
-def count_running_other_boards(
-    board: Optional[str] = None,
-    current_path: Optional[str] = None,
-) -> tuple[int, dict[str, int]]:
-    """``(total, per_assignee)`` ``running`` tasks across every board EXCEPT ``board``.
-
-    Caps bound the HOST, but each board's tick only sees its own DB; without
-    this a derived cap of N gets multiplied by the number of active boards.
-    The per-profile cap needs the same walk as the host-level cap: a profile's
-    quota is consumed by its workers wherever they run, so a board-local count
-    multiplies that cap too. One walk serves both so they can never disagree
-    about which boards exist.
-
-    ``total`` counts every ``running`` task; ``per_assignee`` buckets the ones
-    with a non-null assignee (a running task with no assignee belongs to no
-    profile and cannot consume a profile's quota). ``current_path`` is the DB
-    to exclude — the caller's live connection when known, else the slug's
-    resolved path. Boards are matched by resolved DB path, so
-    ``HERMES_KANBAN_DB`` (pins every board to one file) yields ``(0, {})``.
-    Fails open per board.
-    """
-    if current_path is None:
-        try:
-            current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
-        except Exception:
-            current_path = None
-    try:
-        boards = _kb.list_boards(include_archived=False)
-    except Exception:
-        return 0, {}
-    total = 0
-    counts: dict[str, int] = {}
-    seen_paths: set[str] = set()
-    for meta in boards:
-        slug = meta.get("slug") or _kb.DEFAULT_BOARD
-        try:
-            path = _kb.kanban_db_path(board=slug).expanduser()
-            resolved = str(path.resolve())
-            if current_path is not None and resolved == current_path:
-                continue
-            if not path.exists():
-                continue
-            # Two slugs can resolve to the SAME file (a board dir plus the
-            # default board under an env pin). Counting that file twice would
-            # inflate the cap's input, so dedupe on the resolved path.
-            if resolved in seen_paths:
-                continue
-            seen_paths.add(resolved)
-            other = _kbc.connect(board=slug)
-            try:
-                total += count_running_tasks(other)
-                for prow in other.execute(
-                    "SELECT assignee, COUNT(*) AS n FROM tasks "
-                    "WHERE status = 'running' AND assignee IS NOT NULL "
-                    "GROUP BY assignee"
-                ):
-                    name = prow["assignee"]
-                    counts[name] = counts.get(name, 0) + int(prow["n"])
-            finally:
-                with contextlib.suppress(Exception):
-                    other.close()
-        except Exception:
-            continue
-    return total, counts
-
-
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
-    """Total ``running`` tasks across every board EXCEPT ``board``.
-
-    Caps bound the HOST, but each board's tick only sees its own DB; without
-    this a derived cap of N gets multiplied by the number of active boards.
-    Boards are matched by resolved DB path, so ``HERMES_KANBAN_DB`` (pins every
-    board to one file) yields 0. Fails open per board.
-    """
-    total, _counts = count_running_other_boards(board)
-    return total
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
