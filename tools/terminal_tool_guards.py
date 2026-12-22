@@ -387,9 +387,10 @@ def write_safe_root_block(*, command: str, cwd: str, workdir: Optional[str],
                           session_key: str) -> Optional[str]:
     """Refuse commands that write outside the profile's write-safe roots.
 
-    The file tools honour HERMES_WRITE_SAFE_ROOT; the terminal did not, so ``echo x >
-    <repo>/f`` slipped through and the agent could write into the product checkout. The roots
-    travel in HERMES_PROFILE_WRITE_SAFE_ROOT, injected per profile by the dispatcher
+    The file tools have their own channel (HERMES_WRITE_SAFE_ROOT); the terminal had none,
+    so ``echo x > <repo>/f`` slipped through and the agent could write into the product
+    checkout. This guard is the TERMINAL's channel only: the roots travel in
+    HERMES_PROFILE_WRITE_SAFE_ROOT, injected per profile by the dispatcher
     (hermes_cli/kanban_db_write_policy); a profile that declares none keeps today's
     behaviour. Local backend only: a remote or container backend writes inside its own
     filesystem, not this profile's. Returns the JSON error string when blocked.
