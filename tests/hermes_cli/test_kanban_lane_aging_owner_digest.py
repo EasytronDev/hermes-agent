@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -122,6 +123,196 @@ def test_lane_order_clause_matches_python_computation(kanban_home):
     expected = klo.effective_priority(10, created, now=now)
     assert klo.aging_points(3 * 24 * 3600) == 360
     assert expected == 370.0
+
+
+# ---------------------------------------------------------------------------
+# 1b. The SQL clause must reject the SAME band as the Python helper
+# ---------------------------------------------------------------------------
+
+
+def _clause_expression(now: int) -> str:
+    """The effective-priority expression carried by the lane's ORDER BY.
+
+    Read out of the clause string itself, so the test pins the SQL that
+    actually orders the lane and not a helper that happens to build it.
+    """
+    clause = klo.lane_order_clause(now=now)
+    prefix, suffix = "ORDER BY (", ") DESC, created_at ASC"
+    assert clause.startswith(prefix) and clause.endswith(suffix), (
+        f"the lane clause changed shape: {clause!r}"
+    )
+    return clause[len(prefix):-len(suffix)]
+
+
+def _clause_effective_priority(conn, priority: int, created_at, now: int):
+    """The effective priority the lane's ORDER BY gives a row.
+
+    Evaluated by SQLite against the clause's own expression, so this is
+    the value that really sorts the lane.
+    """
+    row = conn.execute(
+        "SELECT (" + _clause_expression(now) + ") "
+        "FROM (SELECT ? AS priority, ? AS created_at)",
+        (priority, created_at),
+    ).fetchone()
+    return row[0]
+
+
+def test_clause_rejects_the_same_band_as_the_python(kanban_home):
+    """The clause must reject what :func:`normalize_epoch_seconds` rejects.
+
+    The Python rejects a timestamp that is neither plausible seconds nor
+    plausible milliseconds (``created_at < 1e9``, or NULL) and gives that
+    card **no** boost. The clause must reject the same band: before the
+    fix it only normalized milliseconds, so ``created_at = 0`` earned the
+    MAXIMUM boost (1050 in the SQL against 50.0 in the Python) and the
+    malformed card was dispatched FIRST — the opposite of what the module
+    promises in four places.
+    """
+    now = int(time.time())
+    with kbc.connect() as conn:
+        # A non-numeric stamp is rejected too: the SQL casts the column, so
+        # it lands in the same unusable band as the Python helper.
+        unusable: list[Any] = [
+            None,
+            0,
+            1000,
+            999_999_999,
+            -5,
+            "not-a-timestamp",
+            "",
+            "1e9",
+            "0x10",
+            "1700000000.5",
+            # SQLite's CAST takes the numeric PREFIX of a string, so these
+            # used to cast to a perfectly plausible stamp — '1700000000000abc'
+            # to a millisecond one — and earn the maximum boost.
+            "1700000000000abc",
+            "1__0",
+            "_1700000000",
+            "1700000000_",
+        ]
+        for created_at in unusable:
+            sql = _clause_effective_priority(conn, 50, created_at, now=now)
+            python = klo.effective_priority(50, created_at, now=now)
+            assert sql == python, (
+                f"created_at={created_at!r}: the clause gives {sql!r}, the "
+                f"Python gives {python!r} — the clause must reject the same "
+                f"band as normalize_epoch_seconds"
+            )
+        # The bands that ARE readable still compute the right age.
+        three_days = now - 3 * 24 * 3600
+        assert _clause_effective_priority(conn, 10, three_days, now=now) == 370.0
+        assert _clause_effective_priority(conn, 10, three_days * 1000, now=now) == 370.0
+
+
+def test_clause_does_not_read_a_numeric_prefix(kanban_home):
+    """A timestamp with trailing junk must not be read as a number.
+
+    SQLite's ``CAST`` takes the numeric PREFIX of a string, so
+    ``'1700000000000abc'`` casts to a plausible millisecond stamp — a
+    timestamp from 2001, which the clause then reads as a ~25 year old
+    card and hands the MAXIMUM boost. Python's ``int()`` rejects the
+    string outright, so the card keeps its plain priority.
+
+    The two sides must not disagree about that: the malformed card would
+    otherwise take the maximum boost and lead the lane.
+    """
+    now = int(time.time())
+    with kbc.connect() as conn:
+        sql = _clause_effective_priority(conn, 50, "1700000000000abc", now=now)
+        python = klo.effective_priority(50, "1700000000000abc", now=now)
+        assert sql == python == 50.0, (
+            f"the clause gives {sql!r}, the Python gives {python!r} — a "
+            f"timestamp with trailing junk carries no age and must keep its "
+            f"plain priority"
+        )
+        assert sql < 1000, (
+            f"the clause gave {sql!r} — a malformed timestamp must never earn "
+            f"the maximum boost"
+        )
+
+
+def test_clause_reads_a_text_timestamp_like_python(kanban_home):
+    """A TEXT timestamp must mean the same thing on both sides.
+
+    SQLite's INTEGER affinity turns a numeric string into an integer on
+    the way in, so a text timestamp only survives when it is NOT a plain
+    number. The two sides then have to agree on what it means: Python's
+    ``int()`` takes a signed integer, strips whitespace and allows single
+    underscores between digits, while SQLite's ``CAST`` takes the numeric
+    PREFIX of the string. The clause must not let the prefix reading win.
+    """
+    now = int(time.time())
+    readable: list[Any] = [
+        "1700000000",
+        "01700000000",
+        "+1700000000",
+        "1_000_000_000",
+        " 1700000000 ",
+        "\t1700000000",
+        "1700000000\t",
+    ]
+    with kbc.connect() as conn:
+        for created_at in readable:
+            sql = _clause_effective_priority(conn, 50, created_at, now=now)
+            python = klo.effective_priority(50, created_at, now=now)
+            assert sql == python, (
+                f"created_at={created_at!r}: the clause gives {sql!r}, the "
+                f"Python gives {python!r} — both sides must read a text "
+                f"timestamp the same way"
+            )
+            assert sql > 50, (
+                f"created_at={created_at!r}: a readable timestamp must still "
+                f"earn its age, got {sql!r}"
+            )
+
+
+def test_lane_order_follows_the_python_computation(kanban_home):
+    """The dispatch order must be the order the Python computation predicts.
+
+    Every row below has a DISTINCT effective priority under
+    :func:`effective_priority`, so the expected order is unambiguous — and
+    the malformed rows (``created_at`` of 0 and 1000) must sit exactly
+    where their plain priority puts them, not at the front of the lane.
+    """
+    now = int(time.time())
+    three_days = now - 3 * 24 * 3600
+    with kbc.connect() as conn:
+        malformed_zero = _make_ready(conn, "malformed-zero", 50, 0)
+        malformed_thousand = _make_ready(conn, "malformed-thousand", 30, 1000)
+        normal = _make_ready(conn, "normal", 100, now - 60)
+        old = _make_ready(conn, "old", 10, three_days)
+        old_ms = _make_ready(conn, "old-in-ms", 20, three_days * 1000)
+
+        order = [row["id"] for row in kbd._lane_rows(conn, "ready")]
+
+    assert order == [old_ms, old, normal, malformed_zero, malformed_thousand], (
+        "the lane must dispatch by effective priority: the 3-day-old cards "
+        "(380 and 370) first, then the fresh priority=100 card, then the two "
+        "malformed cards on their PLAIN priority (50 and 30) — a malformed "
+        "created_at must never earn a boost"
+    )
+
+
+def test_a_malformed_card_never_leads_the_lane(kanban_home):
+    """A card with an unreadable age keeps its plain priority.
+
+    It must not be dispatched before a card whose plain priority is
+    HIGHER, and it must not lead the lane at all.
+    """
+    now = int(time.time())
+    with kbc.connect() as conn:
+        malformed = _make_ready(conn, "malformed", 50, 0)
+        normal = _make_ready(conn, "normal", 100, now - 60)
+
+        order = [row["id"] for row in kbd._lane_rows(conn, "ready")]
+
+    assert order.index(normal) < order.index(malformed), (
+        "a card with an unusable created_at must keep its plain priority "
+        "(boost 0) and never overtake a card with a higher priority"
+    )
+    assert order[0] != malformed, "a malformed card must not lead the lane"
 
 
 # ---------------------------------------------------------------------------
