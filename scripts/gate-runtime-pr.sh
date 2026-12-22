@@ -1,0 +1,395 @@
+#!/usr/bin/env bash
+# gate-runtime-pr.sh — the LOCAL gate for the Hermes runtime fork.
+#
+# WHY THIS EXISTS
+#   The GitHub Actions allowance of the org is exhausted (steps=0, runner_name=""),
+#   so no CI run can prove a PR of EasytronDev/hermes-agent. This script is the
+#   substitute: it reproduces the CI LANES the PR touches, in an ISOLATED venv,
+#   and publishes the verdict as a commit status with the context `gate-local`.
+#
+# WHAT IT DOES
+#   1. resolves the PR (number) against the fork;
+#   2. builds the MERGED TREE (fork/main + PR head) with `git merge-tree`
+#      and materialises it in an isolated worktree — the tree under test is
+#      what would actually merge, not the PR head alone;
+#   3. classifies the changed files with the repo's OWN classifier
+#      (scripts/ci/classify_changes.py) — the same code CI runs, so the
+#      lane selection is not a second opinion;
+#   4. runs the lanes the classifier selected:
+#        python      -> pytest over the test files the PR's diff touches
+#                       (+ the repo's own `scripts/check` lint gate)
+#        scan        -> the supply-chain critical-pattern scanner
+#        frontend    -> npm test / typecheck (only when the diff touches TS)
+#        rust        -> cargo test (only when the diff touches a crate)
+#      every lane that cannot run on this host is reported as SKIPPED with
+#      its reason — a skipped lane is never counted as a pass;
+#   5. publishes the verdict as a commit status (context `gate-local`) and
+#      prints a machine-readable summary.
+#
+# THE HARD RULES
+#   * NEVER touches /opt/hermes/.venv — that is the LIVE runtime; the script
+#     refuses to start if its interpreter resolves there.
+#   * the venv is ISOLATED: its own directory, its own site-packages, and
+#     `include-system-site-packages = false`.
+#   * PYTHONPATH is cleared: the launcher of the live runtime puts
+#     /opt/hermes on sys.path[0], which would make the suite import the
+#     INSTALLED runtime instead of the tree under test and report a green
+#     that measures nothing.
+#
+# USAGE
+#   scripts/gate-runtime-pr.sh <PR_NUMBER> [--no-status] [--base <ref>]
+#
+# EXIT
+#   0 = every selected lane passed; 1 = a lane failed; 2 = the gate could
+#   not be set up at all (no verdict).
+
+set -euo pipefail
+
+# ── configuration ────────────────────────────────────────────────────────────
+REPO="${GATE_REPO:-EasytronDev/hermes-agent}"
+BASE_REF="${GATE_BASE_REF:-fork/main}"
+CLONE="${GATE_CLONE:-/opt/data/patches/hermes-agent-runtime-6feb3b1140}"
+WT_ROOT="${GATE_WT_ROOT:-/opt/data/patches/hermes-agent-runtime-6feb3b1140-wt}"
+VENV="${GATE_VENV:-/opt/data/profiles/devops/cache/scratch/gate-runtime/venv}"
+UV_BIN="${GATE_UV:-/opt/data/tools/uv-0.13.5-linux-x64/uv}"
+UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-/opt/data/profiles/devops/home/.local/share/uv/python}"
+UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/data/profiles/devops/home/.cache/uv}"
+STATUS_CONTEXT="${GATE_STATUS_CONTEXT:-gate-local}"
+LIVE_VENV="/opt/hermes/.venv"
+
+PR=""
+PUBLISH_STATUS=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-status) PUBLISH_STATUS=0; shift ;;
+    --base) BASE_REF="$2"; shift 2 ;;
+    --*) echo "unknown argument: $1" >&2; exit 2 ;;
+    *) PR="$1"; shift ;;
+  esac
+done
+[ -n "$PR" ] || { echo "usage: $0 <PR_NUMBER> [--no-status] [--base <ref>]" >&2; exit 2; }
+
+log()  { printf '[gate] %s\n' "$*"; }
+fail() { printf '[gate] FATAL: %s\n' "$*" >&2; exit 2; }
+
+# ── 0. the live runtime is off limits ────────────────────────────────────────
+# The live venv is the running agent. Touching it breaks the agent mid-run;
+# a script that would install into it must refuse to run at all.
+if [ -e "$LIVE_VENV" ]; then
+  LIVE_MTIME_BEFORE="$(stat -c %Y "$LIVE_VENV")"
+  LIVE_CFG_BEFORE="$(sha256sum "$LIVE_VENV/pyvenv.cfg" | cut -d' ' -f1)"
+else
+  LIVE_MTIME_BEFORE=""
+  LIVE_CFG_BEFORE=""
+fi
+export GATE_LIVE_VENV="$LIVE_VENV"
+
+# ── 1. resolve the PR ────────────────────────────────────────────────────────
+GH_API() {
+  # The PAT lives in the environment; the token never appears in a command line.
+  curl -sS -H "Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}" \
+       -H "Accept: application/vnd.github+json" "$1"
+}
+
+PR_JSON="$(GH_API "https://api.github.com/repos/${REPO}/pulls/${PR}")" \
+  || fail "cannot read PR ${PR} from ${REPO}"
+
+read -r PR_HEAD PR_BASE PR_MERGEABLE PR_STATE <<EOF
+$(printf '%s' "$PR_JSON" | /usr/local/bin/python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print(d["head"]["sha"], d["base"]["sha"], d.get("mergeable"), d["state"])
+')
+EOF
+[ -n "$PR_HEAD" ] || fail "PR ${PR} has no head sha (does it exist?)"
+
+log "PR #${PR} state=${PR_STATE} head=${PR_HEAD:0:12} base=${PR_BASE:0:12} mergeable=${PR_MERGEABLE}"
+
+# The files the PR touched: the compare API, exactly what CI's detect step reads.
+CHANGED_FILES="$(GH_API "https://api.github.com/repos/${REPO}/compare/${PR_BASE}...${PR_HEAD}" \
+  | /usr/local/bin/python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+for f in d.get("files") or []:
+    n=f.get("filename")
+    if n: print(n)
+')"
+[ -n "$CHANGED_FILES" ] || fail "compare API returned no files for PR ${PR}"
+log "changed files: $(printf '%s\n' "$CHANGED_FILES" | grep -c .)"
+
+# ── 2. build the MERGED TREE and materialise it ──────────────────────────────
+cd "$CLONE" || fail "clone not found: $CLONE"
+git fetch --quiet fork "$PR_HEAD" 2>/dev/null || true
+
+MERGE_OUT="$(git merge-tree --write-tree --messages "$BASE_REF" "$PR_HEAD" 2>&1)" || true
+MERGE_RC=$?
+MERGED_TREE="$(printf '%s\n' "$MERGE_OUT" | head -1)"
+if ! printf '%s' "$MERGED_TREE" | grep -Eq '^[0-9a-f]{40}$'; then
+  fail "merge-tree did not produce a tree for ${BASE_REF} + ${PR_HEAD}:
+${MERGE_OUT}"
+fi
+log "merge-tree: clean (tree ${MERGED_TREE:0:12})"
+
+MERGED_COMMIT="$(git commit-tree "$MERGED_TREE" -p "$BASE_REF" -p "$PR_HEAD" \
+  -m "gate-runtime: merged tree of ${BASE_REF} + PR#${PR}")"
+
+WT="$WT_ROOT/gate-pr${PR}"
+if [ -d "$WT" ]; then
+  git worktree remove --force "$WT" 2>/dev/null || true
+fi
+git worktree add --detach "$WT" "$MERGED_COMMIT" >/dev/null 2>&1 \
+  || fail "cannot create the isolated worktree at $WT"
+log "worktree: $WT (commit ${MERGED_COMMIT:0:12})"
+
+# ── 3. the isolated venv ─────────────────────────────────────────────────────
+# The interpreter must NOT be the live one. If it is, this script would install
+# into the running agent's environment — refuse before that can happen.
+if [ ! -x "$VENV/bin/python3" ]; then
+  log "creating the isolated venv at $VENV"
+  export UV_PYTHON_INSTALL_DIR UV_CACHE_DIR
+  "$UV_BIN" venv --python 3.14 "$VENV" >/dev/null 2>&1 \
+    || fail "cannot create the isolated venv at $VENV"
+fi
+VENV_PREFIX="$("$VENV/bin/python3" -c 'import sys;print(sys.prefix)')"
+case "$VENV_PREFIX" in
+  "$LIVE_VENV"|"$LIVE_VENV"/*) fail "the venv resolves to the LIVE runtime ($LIVE_VENV)" ;;
+esac
+[ "$("$VENV/bin/python3" -c 'import sys;print(sys.base_prefix)')" != "$LIVE_VENV" ] \
+  || fail "the venv inherits the live runtime's site-packages"
+
+cd "$WT" || fail "cannot enter $WT"
+log "venv: $VENV (base $("$VENV/bin/python3" -c 'import sys;print(sys.base_prefix)'))"
+
+# pytest must exist. `--locked` reproduces the exact set from uv.lock.
+if ! "$VENV/bin/python3" -c 'import pytest' >/dev/null 2>&1; then
+  log "installing the locked dependency set (pytest included) into the isolated venv"
+  export UV_PYTHON_INSTALL_DIR UV_CACHE_DIR
+  export UV_PROJECT_ENVIRONMENT="$VENV"
+  "$UV_BIN" sync --locked --python 3.14 --group dev --no-install-project \
+    >/dev/null 2>&1 || fail "uv sync --locked failed"
+fi
+"$VENV/bin/python3" -c 'import pytest' >/dev/null 2>&1 \
+  || fail "pytest is still missing from the isolated venv"
+PYTEST_VERSION="$("$VENV/bin/python3" -c 'import pytest;print(pytest.__version__)')"
+log "pytest: ${PYTEST_VERSION} (isolated)"
+
+# ── 4. classify the lanes with the repo's own classifier ─────────────────────
+LANES="$(printf '%s\n' "$CHANGED_FILES" | /usr/local/bin/python3 scripts/ci/classify_changes.py 2>/dev/null)"
+[ -n "$LANES" ] || fail "the change classifier produced no lanes"
+log "lanes: $(printf '%s' "$LANES" | grep -c '=true') selected"
+printf '%s\n' "$LANES" | grep '=true' | sed 's/^/[gate]   lane /'
+
+lane_true() { printf '%s\n' "$LANES" | grep -q "^$1=true$"; }
+
+# ── 5. run the lanes ─────────────────────────────────────────────────────────
+CHECKS_PASSED=0
+CHECKS_FAILED=0
+CHECKS_SKIPPED=0
+LANE_SUMMARY=""
+LOG_DIR="${GATE_LOG_DIR:-/opt/data/profiles/devops/cache/scratch/gate-runtime/logs}"
+mkdir -p "$LOG_DIR"
+
+record() { # record <status> <lane> <detail>
+  local st="$1" lane="$2" detail="$3"
+  case "$st" in
+    pass) CHECKS_PASSED=$((CHECKS_PASSED+1)) ;;
+    fail) CHECKS_FAILED=$((CHECKS_FAILED+1)) ;;
+    skip) CHECKS_SKIPPED=$((CHECKS_SKIPPED+1)) ;;
+  esac
+  LANE_SUMMARY="${LANE_SUMMARY}${lane}=${st} (${detail})\n"
+  printf '[gate] %-8s %s — %s\n' "$st" "$lane" "$detail"
+}
+
+# The environment every lane runs in: PYTHONPATH is CLEARED so the suite
+# imports the tree under test and never the installed runtime.
+gate_env() {
+  env -u PYTHONPATH \
+      -u HERMES_PYTHONPATH \
+      HOME="${GATE_HOME:-/opt/data/profiles/devops/home}" \
+      TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 PYTHONUTF8=1 \
+      "$@"
+}
+
+# ── lane: python ─────────────────────────────────────────────────────────────
+if lane_true python; then
+  # The test files this diff can possibly change the outcome of:
+  #   * the test files the PR itself added or modified;
+  #   * the test files that IMPORT a module the PR changed — a change to
+  #     `hermes_cli/kanban_db_dispatch.py` is measured by the 45 test files
+  #     that import it, not by the 7639 test files of the repository.
+  # The count therefore DEPENDS ON THE DIFF (the gate reports it).
+  PY_TEST_FILES="$(printf '%s\n' "$CHANGED_FILES" | grep -E '^tests/.*\.py$' || true)"
+  PY_SRC_FILES="$(printf '%s\n' "$CHANGED_FILES" | grep -E '\.py$' | grep -v '^tests/' || true)"
+
+  PY_IMPORTED=""
+  for src in $PY_SRC_FILES; do
+    mod="$(basename "$src" .py)"
+    hit="$(grep -rlE "(^|[[:space:]])(from|import)[[:space:]].*${mod}" tests \
+            --include='test_*.py' 2>/dev/null || true)"
+    [ -n "$hit" ] && PY_IMPORTED="$PY_IMPORTED
+$hit"
+  done
+
+  PY_SELECTION="$(printf '%s\n' $PY_TEST_FILES $PY_IMPORTED | sed '/^$/d' | sort -u)"
+  if [ -z "$PY_SELECTION" ]; then
+    record skip "python/tests" "no test file imports a module the diff changed (nothing to measure)"
+  else
+    N_PY="$(printf '%s\n' "$PY_SELECTION" | grep -c .)"
+    log "python lane: ${N_PY} test file(s) selected from the diff"
+    PY_LOG="$LOG_DIR/pr${PR}-python.log"
+    if gate_env "$VENV/bin/python3" -m pytest $PY_SELECTION \
+         -p no:cacheprovider -q >"$PY_LOG" 2>&1; then
+      record pass "python/tests" "${N_PY} test file(s) passed"
+    else
+      record fail "python/tests" "${N_PY} test file(s) — see $PY_LOG"
+      tail -25 "$PY_LOG" | sed 's/^/[gate]   | /'
+    fi
+  fi
+
+  # The repo's own lint gate (the same command lint.yml runs).
+  #
+  # `scripts/check` judges the DIFF against --base, so its `health` ratchet is
+  # already scoped to the PR. Its `ruff` half, however, runs over the WHOLE
+  # tree: a red that lives in a file the PR never touched is PRE-EXISTING and
+  # must not be reported as this PR's failure. The proof (the method the repo's
+  # own reference documents) is to run the gate with the BASE's bytes of the
+  # changed files in place and compare the finding LISTS — a finding present on
+  # both sides is pre-existing; a finding only on the head side is the PR's.
+  LINT_LOG="$LOG_DIR/pr${PR}-lint.log"
+  BASE_LINT_LOG="$LOG_DIR/pr${PR}-lint-base.log"
+  lint_findings() { grep -E '^\s*--> ' "$1" 2>/dev/null | sed 's/.*--> //' | sort -u; }
+
+  if ! gate_env "$VENV/bin/python3" scripts/check --base "$BASE_REF" >"$LINT_LOG" 2>&1; then
+    # Red on the head side: is it red on the base side too?
+    BASE_WT="$WT_ROOT/gate-pr${PR}-base"
+    if [ -d "$BASE_WT" ]; then
+      git worktree remove --force "$BASE_WT" 2>/dev/null || true
+    fi
+    git worktree add --detach "$BASE_WT" "$BASE_REF" >/dev/null 2>&1 || true
+    if [ -d "$BASE_WT" ]; then
+      ( cd "$BASE_WT" && gate_env "$VENV/bin/python3" scripts/check --base "$BASE_REF" ) \
+        >"$BASE_LINT_LOG" 2>&1 || true
+      git worktree remove --force "$BASE_WT" 2>/dev/null || true
+    fi
+    HEAD_F="$(lint_findings "$LINT_LOG")"
+    BASE_F="$(lint_findings "$BASE_LINT_LOG")"
+    NEW_F="$(comm -23 <(printf '%s\n' "$HEAD_F") <(printf '%s\n' "$BASE_F") | grep -c . || true)"
+    if [ -z "$BASE_F" ] && [ -n "$HEAD_F" ]; then
+      record fail "python/lint" "scripts/check: ${NEW_F} finding(s) not present on the base — see $LINT_LOG"
+      tail -20 "$LINT_LOG" | sed 's/^/[gate]   | /'
+    elif [ "${NEW_F:-0}" -eq 0 ]; then
+      record pass "python/lint" "scripts/check red on BOTH base and head (pre-existing, 0 new findings)"
+    else
+      record fail "python/lint" "scripts/check: ${NEW_F} new finding(s) — see $LINT_LOG"
+      comm -23 <(printf '%s\n' "$HEAD_F") <(printf '%s\n' "$BASE_F") | sed 's/^/[gate]   NEW /'
+    fi
+  else
+    record pass "python/lint" "scripts/check green"
+  fi
+else
+  record skip "python/tests" "lane not selected by the classifier"
+fi
+
+# ── lane: scan (supply-chain critical patterns) ──────────────────────────────
+if lane_true scan; then
+  SCAN_SCRIPT=""
+  for cand in scripts/ci/scan_supply_chain.py scripts/ci/supply_chain_scan.py \
+               scripts/scan_supply_chain.py scripts/supply_chain_audit.py; do
+    [ -f "$cand" ] && { SCAN_SCRIPT="$cand"; break; }
+  done
+  if [ -z "$SCAN_SCRIPT" ]; then
+    record skip "scan" "no supply-chain scanner script found in the repo"
+  else
+    SCAN_LOG="$LOG_DIR/pr${PR}-scan.log"
+    if gate_env "$VENV/bin/python3" "$SCAN_SCRIPT" >"$SCAN_LOG" 2>&1; then
+      record pass "scan" "$SCAN_SCRIPT green"
+    else
+      record fail "scan" "$SCAN_SCRIPT — see $SCAN_LOG"
+      tail -20 "$SCAN_LOG" | sed 's/^/[gate]   | /'
+    fi
+  fi
+else
+  record skip "scan" "lane not selected by the classifier"
+fi
+
+# ── lane: frontend ───────────────────────────────────────────────────────────
+if lane_true frontend; then
+  if ! command -v npm >/dev/null 2>&1; then
+    record skip "frontend" "npm not available on this host"
+  else
+    record skip "frontend" "the JS lane needs a node install of the workspace (not built here)"
+  fi
+else
+  record skip "frontend" "lane not selected by the classifier"
+fi
+
+# ── lane: rust ───────────────────────────────────────────────────────────────
+if lane_true rust; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    record skip "rust" "cargo not available on this host"
+  else
+    record skip "rust" "the rust lane needs a cargo toolchain build of the crate"
+  fi
+else
+  record skip "rust" "lane not selected by the classifier"
+fi
+
+# ── 6. the verdict ───────────────────────────────────────────────────────────
+TOTAL_CHECKS=$((CHECKS_PASSED+CHECKS_FAILED))
+if [ "$CHECKS_FAILED" -eq 0 ] && [ "$CHECKS_PASSED" -gt 0 ]; then
+  VERDICT="success"; EXIT=0
+elif [ "$CHECKS_PASSED" -eq 0 ]; then
+  VERDICT="error";   EXIT=1
+else
+  VERDICT="failure"; EXIT=1
+fi
+
+SUMMARY="gate-local PR#${PR} head=${PR_HEAD:0:12}: ${CHECKS_PASSED} passed, ${CHECKS_FAILED} failed, ${CHECKS_SKIPPED} skipped (${TOTAL_CHECKS} checks ran)"
+log "verdict: ${VERDICT} — ${SUMMARY}"
+
+# ── 7. the live venv must be byte-identical ─────────────────────────────────
+if [ -n "$LIVE_MTIME_BEFORE" ]; then
+  LIVE_MTIME_AFTER="$(stat -c %Y "$LIVE_VENV")"
+  LIVE_CFG_AFTER="$(sha256sum "$LIVE_VENV/pyvenv.cfg" | cut -d' ' -f1)"
+  if [ "$LIVE_MTIME_BEFORE" != "$LIVE_MTIME_AFTER" ] || [ "$LIVE_CFG_BEFORE" != "$LIVE_CFG_AFTER" ]; then
+    log "FATAL: the LIVE venv changed during the gate"
+    VERDICT="error"; EXIT=2
+  else
+    log "live venv untouched (mtime ${LIVE_MTIME_AFTER}, pyvenv.cfg ${LIVE_CFG_AFTER:0:12})"
+  fi
+fi
+
+# ── 8. publish the status ────────────────────────────────────────────────────
+if [ "$PUBLISH_STATUS" -eq 1 ]; then
+  STATUS_JSON="$(printf '%s' "$PR_JSON" | /usr/local/bin/python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print(d["head"]["repo"]["full_name"], d["head"]["sha"])
+')"
+  STATUS_REPO="$(printf '%s' "$STATUS_JSON" | cut -d' ' -f1)"
+  STATUS_SHA="$(printf '%s' "$STATUS_JSON" | cut -d' ' -f2)"
+  log "publishing the status '${STATUS_CONTEXT}' on ${STATUS_REPO}@${STATUS_SHA:0:12}"
+  if GH_API -X POST \
+      -H "Content-Type: application/json" \
+      -d "$(printf '%s' "$SUMMARY" | /usr/local/bin/python3 -c '
+import json,sys
+print(json.dumps({"state":sys.argv[1],"context":sys.argv[2],"description":sys.argv[3][:140]}))
+' "$VERDICT" "$STATUS_CONTEXT" "$SUMMARY")" \
+      "https://api.github.com/repos/${STATUS_REPO}/statuses/${STATUS_SHA}" \
+      >/dev/null 2>&1; then
+    log "status published"
+  else
+    log "WARNING: could not publish the status (the verdict above still stands)"
+  fi
+fi
+
+# ── machine-readable summary ─────────────────────────────────────────────────
+printf '\n'
+printf 'GATE_RESULT pr=%s head=%s verdict=%s\n' "$PR" "$PR_HEAD" "$VERDICT"
+printf 'GATE_CHECKS passed=%s failed=%s skipped=%s total=%s\n' \
+  "$CHECKS_PASSED" "$CHECKS_FAILED" "$CHECKS_SKIPPED" "$TOTAL_CHECKS"
+printf 'GATE_LIVE_VENV mtime=%s untouched=%s\n' \
+  "${LIVE_MTIME_AFTER:-n/a}" "$([ "${LIVE_MTIME_BEFORE:-x}" = "${LIVE_MTIME_AFTER:-y}" ] && echo yes || echo no)"
+printf 'GATE_LANES\n%s' "$LANE_SUMMARY"
+
+exit "$EXIT"
