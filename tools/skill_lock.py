@@ -328,6 +328,95 @@ def _check_file_verbs(verb: str, args: list[str], scope: _Scope) -> str | None:
     return scope.hit(dest, ancestor="skills" if merges else "")
 
 
+# npm/make/dd/curl do not take their write target as a plain path operand, so the
+# tables above miss them: `npm install --prefix DIR`, `make -C DIR`, `dd of=FILE`,
+# `curl -o FILE`. Each names its own target; when the option is absent the write
+# lands in the working directory (npm/make) or nowhere at all (dd/curl write stdout).
+_NPM_VALUE_FLAGS = frozenset({
+    "--prefix", "--registry", "--userconfig", "--globalconfig", "--loglevel", "--cache",
+    "--workspace", "-w", "--tag", "--otp", "--save-prefix", "--before", "--proxy",
+    "--https-proxy", "--cafile", "--cert", "--key",
+})
+_NPM_WRITE_SUBCOMMANDS = frozenset({
+    "install", "i", "ci", "add", "uninstall", "remove", "rm", "update", "upgrade",
+    "link", "unlink", "dedupe", "prune", "rebuild", "run", "run-script", "exec",
+    "pack", "publish", "init",
+})
+# make's read-only modes: they print the recipe instead of running it.
+_MAKE_READ_ONLY_FLAGS = frozenset({
+    "-n", "--dry-run", "--just-print", "-q", "--question", "--version", "--help",
+})
+
+
+def _option_value(args: list[str], names: Iterable[str]) -> str | None:
+    """The value of the first of *names* (``--opt V`` or ``--opt=V``)."""
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+    return None
+
+
+def _npm_subcommand(args: list[str]) -> str:
+    """npm's subcommand: the first positional argument after the global flags."""
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg in _NPM_VALUE_FLAGS:
+            skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        return arg
+    return ""
+
+
+def _tool_write_target(verb: str, args: list[str], cwd: str) -> str | None:
+    """The path the verb writes into, or None when it writes no file.
+
+    npm/make fall back to the working directory (npm writes node_modules and the
+    lockfile there, make writes its targets there); dd/curl write stdout unless
+    they are given a target.
+    """
+    if verb == "dd":
+        return _option_value(args, ("of",))
+    if verb == "curl":
+        target = _option_value(args, ("--output", "-o"))
+        if target is None:
+            for arg in args:
+                if arg.startswith("-o") and not arg.startswith("--") and len(arg) > 2:
+                    return arg[2:]  # curl's glued -oFILE
+        if target is None and ("-O" in args or "--remote-name" in args):
+            return cwd  # the remote name lands in the working directory
+        if target == "-":
+            return None  # curl writes the body to stdout, not to a file
+        return target
+    if verb == "npm":
+        if _npm_subcommand(args) not in _NPM_WRITE_SUBCOMMANDS:
+            return None
+        target = _option_value(args, ("--prefix",))
+        if target is None and ("-g" in args or "--global" in args):
+            return os.path.expanduser("~")  # the global prefix lives under the home
+        return target if target is not None else cwd
+    if verb == "make":
+        if any(flag in args for flag in _MAKE_READ_ONLY_FLAGS):
+            return None
+        return _option_value(args, ("-C", "--directory")) or cwd
+    return None
+
+
+def _check_tool_writes(verb: str, args: list[str], scope: _Scope) -> str | None:
+    """npm/make/dd/curl: the write target is named by an option, not by an operand."""
+    target = _tool_write_target(verb, args, scope.cwd)
+    if target is None:
+        return None
+    return scope.hit(target)
+
+
 def _check_inplace(verb: str, args: list[str], scope: _Scope) -> str | None:
     if verb in _INPLACE_EDITORS and any(
             a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--") and "i" in a) for a in args):
@@ -408,8 +497,8 @@ def _check_interpreter(verb: str, args: list[str], scope: _Scope) -> str | None:
     return None
 
 
-_ARGV_CHECKS = (_check_unlock, _check_file_verbs, _check_inplace, _check_find, _check_git,
-                _check_extract, _check_interpreter)
+_ARGV_CHECKS = (_check_unlock, _check_file_verbs, _check_tool_writes, _check_inplace,
+                _check_find, _check_git, _check_extract, _check_interpreter)
 
 
 def _argv_refusal(argv: list[str], cwd: str, policy, depth: int,
