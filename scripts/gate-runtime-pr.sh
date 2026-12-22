@@ -141,6 +141,17 @@ git worktree add --detach "$WT" "$MERGED_COMMIT" >/dev/null 2>&1 \
   || fail "cannot create the isolated worktree at $WT"
 log "worktree: $WT (commit ${MERGED_COMMIT:0:12})"
 
+# A checkout of the BASE tree, used ONLY to answer one question: which of the
+# selected test files exist on the base (a test the PR ADDED cannot be
+# compared — it is judged on its own). It is not used to run the base suite
+# here; that runs in the base worktree created by the lane itself.
+BASE_REF_DIR="$WT_ROOT/gate-pr${PR}-basetree"
+if [ -d "$BASE_REF_DIR" ]; then
+  git worktree remove --force "$BASE_REF_DIR" 2>/dev/null || true
+fi
+git worktree add --detach "$BASE_REF_DIR" "$BASE_REF" >/dev/null 2>&1 || true
+[ -d "$BASE_REF_DIR" ] || fail "cannot create the base-tree worktree at $BASE_REF_DIR"
+
 # ── 3. the isolated venv ─────────────────────────────────────────────────────
 # The interpreter must NOT be the live one. If it is, this script would install
 # into the running agent's environment — refuse before that can happen.
@@ -237,12 +248,84 @@ $hit"
     N_PY="$(printf '%s\n' "$PY_SELECTION" | grep -c .)"
     log "python lane: ${N_PY} test file(s) selected from the diff"
     PY_LOG="$LOG_DIR/pr${PR}-python.log"
-    if gate_env "$VENV/bin/python3" -m pytest $PY_SELECTION \
-         -p no:cacheprovider -q >"$PY_LOG" 2>&1; then
-      record pass "python/tests" "${N_PY} test file(s) passed"
+
+    # The repo's CANONICAL runner, not a raw `pytest` call.
+    #
+    # CI runs `scripts/run_tests.sh`, which spawns ONE subprocess PER TEST FILE
+    # (`scripts/run_tests_parallel.py`). That per-file isolation is load-bearing:
+    # a single-process `pytest` over many files leaks module state between them
+    # and produces failures that do not exist under CI (MEASURED on this host:
+    # the same 45 files give 19 failures in ONE process and 0 failures under
+    # the canonical runner, on the SAME tree and the SAME interpreter).
+    # A local gate that does not use the canonical runner therefore measures a
+    # different thing than CI — and would report a red that CI never sees.
+    #
+    # `HERMES_PYTHON` is the runner's documented hook: it is honoured when the
+    # interpreter it points at has pytest, which is exactly our isolated venv.
+    run_python_lane() { # run_python_lane <worktree> <file-list> <log>
+      local wtd="$1" files="$2" out="$3"
+      ( cd "$wtd" && env -u PYTHONPATH \
+          HERMES_PYTHON="$VENV/bin/python3" \
+          HERMES_TEST_WORKERS="${GATE_WORKERS:-16}" \
+          bash scripts/run_tests.sh $files ) >"$out" 2>&1
+    }
+
+    run_python_lane "$WT" "$PY_SELECTION" "$PY_LOG" || true
+    PY_SUMMARY="$(grep -E '^=== Summary' "$PY_LOG" 2>/dev/null | tail -1)"
+    PY_PASSED="$(printf '%s' "$PY_SUMMARY" | sed -n 's/.*[^0-9]\([0-9]\+\) tests passed.*/\1/p')"
+    PY_FAILED="$(printf '%s' "$PY_SUMMARY" | sed -n 's/.*[, ]\([0-9]\+\) failed.*/\1/p')"
+    PY_FAILED="${PY_FAILED:-0}"
+    PY_PASSED="${PY_PASSED:-0}"
+    log "python lane (canonical runner): ${PY_SUMMARY:-no summary}"
+
+    if [ "${PY_FAILED}" -eq 0 ] && [ "${PY_PASSED}" -gt 0 ]; then
+      record pass "python/tests" "${N_PY} file(s), ${PY_PASSED} test(s) passed, 0 failed"
     else
-      record fail "python/tests" "${N_PY} test file(s) — see $PY_LOG"
-      tail -25 "$PY_LOG" | sed 's/^/[gate]   | /'
+      # Red on the head side. Is it red on the base side too?
+      #
+      # The verdict is DIFFERENTIAL, never a raw count: a failure that also
+      # fails on the base is PRE-EXISTING (a property of the base tree or of
+      # this host), not of the diff under review. The comparison is by the SET
+      # of failing test IDS, never by the count, and the base side runs the
+      # SAME files with the SAME interpreter and the SAME isolated venv — the
+      # only difference is the tree.
+      #
+      # A test file the PR ADDED does not exist on the base: it cannot be
+      # compared, so it is judged on its own (it must pass).
+      PY_BASE_SELECTION="$(printf '%s\n' "$PY_SELECTION" | while read -r f; do
+          [ -n "$f" ] || continue
+          if [ -f "$BASE_REF_DIR/$f" ]; then printf '%s\n' "$f"; fi
+        done)"
+      PY_HEAD_FAILS="$(grep -E '^FAILED ' "$PY_LOG" 2>/dev/null | sed 's/^FAILED //' | sed 's/ - .*$//' | sort -u || true)"
+      N_HEAD_FAIL="$(printf '%s\n' "$PY_HEAD_FAILS" | grep -c . || true)"
+
+      BASE_WT="$WT_ROOT/gate-pr${PR}-base"
+      if [ -d "$BASE_WT" ]; then
+        git worktree remove --force "$BASE_WT" 2>/dev/null || true
+      fi
+      git worktree add --detach "$BASE_WT" "$BASE_REF" >/dev/null 2>&1 || true
+      PY_BASE_LOG="$LOG_DIR/pr${PR}-python-base.log"
+      if [ -d "$BASE_WT" ] && [ -n "$PY_BASE_SELECTION" ]; then
+        run_python_lane "$BASE_WT" "$PY_BASE_SELECTION" "$PY_BASE_LOG" || true
+        git worktree remove --force "$BASE_WT" 2>/dev/null || true
+        PY_BASE_FAILS="$(grep -E '^FAILED ' "$PY_BASE_LOG" 2>/dev/null | sed 's/^FAILED //' | sed 's/ - .*$//' | sort -u || true)"
+        # REGRESSIONS = fail on the head side AND NOT on the base side.
+        PY_REGRESSIONS="$(comm -23 <(printf '%s\n' "$PY_HEAD_FAILS") <(printf '%s\n' "$PY_BASE_FAILS") | grep -c . || true)"
+        # The PR's OWN test files exist only on the head side: a failure in one
+        # of them is this PR's own regression.
+        PY_OWN_FAILS="$(printf '%s\n' "$PY_HEAD_FAILS" | grep -F -x -f <(printf '%s\n' "$PY_TEST_FILES") | grep -c . || true)"
+        TOTAL_REG=$(( ${PY_REGRESSIONS:-0} + ${PY_OWN_FAILS:-0} ))
+        if [ "${TOTAL_REG}" -eq 0 ]; then
+          record pass "python/tests" "${N_PY} file(s): ${N_HEAD_FAIL} failure(s), ALL pre-existing on the base (0 regressions)"
+        else
+          record fail "python/tests" "${N_PY} file(s): ${TOTAL_REG} regression(s) (${PY_REGRESSIONS} new + ${PY_OWN_FAILS} in the PR's own tests) — see $PY_LOG"
+          comm -23 <(printf '%s\n' "$PY_HEAD_FAILS") <(printf '%s\n' "$PY_BASE_FAILS") | sed 's/^/[gate]   NEW  /'
+          printf '%s\n' "$PY_HEAD_FAILS" | grep -F -x -f <(printf '%s\n' "$PY_TEST_FILES") | sed 's/^/[gate]   OWN  /'
+        fi
+      else
+        record fail "python/tests" "${N_PY} file(s): ${N_HEAD_FAIL} failure(s) and the base side could not be measured — see $PY_LOG"
+        tail -25 "$PY_LOG" | sed 's/^/[gate]   | /'
+      fi
     fi
   fi
 
@@ -300,11 +383,26 @@ if lane_true scan; then
   if [ -z "$SCAN_SCRIPT" ]; then
     record skip "scan" "no supply-chain scanner script found in the repo"
   else
+    # The scanner judges the DIFF base...head and needs the two SHAs plus a
+    # RUNNER_TEMP to write its reports into — the same contract CI gives it.
     SCAN_LOG="$LOG_DIR/pr${PR}-scan.log"
-    if gate_env "$VENV/bin/python3" "$SCAN_SCRIPT" >"$SCAN_LOG" 2>&1; then
-      record pass "scan" "$SCAN_SCRIPT green"
+    export RUNNER_TEMP="$LOG_DIR/runner-temp"
+    mkdir -p "$RUNNER_TEMP"
+    export _HERMES_PR_BASE_SHA="$PR_BASE"
+    export _HERMES_PR_HEAD_SHA="$PR_HEAD"
+    export GITHUB_OUTPUT="$LOG_DIR/pr${PR}-scan-output.txt"
+    : >"$GITHUB_OUTPUT"
+    SCAN_RC=0
+    for sub in patterns dependency-bounds; do
+      if ! gate_env "$VENV/bin/python3" "$SCAN_SCRIPT" "$sub" >>"$SCAN_LOG" 2>&1; then
+        SCAN_RC=1
+      fi
+    done
+    if [ "$SCAN_RC" -eq 0 ]; then
+      FOUND="$(grep -c 'found=true' "$GITHUB_OUTPUT" 2>/dev/null || true)"
+      record pass "scan" "$SCAN_SCRIPT green (${FOUND} critical finding(s))"
     else
-      record fail "scan" "$SCAN_SCRIPT — see $SCAN_LOG"
+      record fail "scan" "$SCAN_SCRIPT reported a critical pattern — see $SCAN_LOG"
       tail -20 "$SCAN_LOG" | sed 's/^/[gate]   | /'
     fi
   fi
