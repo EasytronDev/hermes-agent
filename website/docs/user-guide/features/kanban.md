@@ -47,10 +47,12 @@ The eight canonical collaboration patterns are catalogued in [Collaboration patt
 
 ## PR completion contracts
 
-Declare PR work at creation with `--completion-contract OWNER/REPO` (or an exact
-`https://github.com/OWNER/REPO/pull/123` URL for existing work). `kanban_create`
+Declare PR work at creation with `--completion-contract owner/repository` (or an exact
+`https://github.com/owner/repository/pull/123` URL for existing work). `kanban_create`
 accepts the same `completion_contract`. Use `local-only` for intentionally local
 work; existing and undeclared cards retain that default. Prose URLs are not policy.
+The `OWNER/REPO` placeholder of this documentation names no repository, so a contract
+that declares it is refused when the card is created.
 
 After publishing, pass `metadata.published_pr` to completion. The first matching
 URL binds the card permanently; retries cannot substitute a green sibling PR.
