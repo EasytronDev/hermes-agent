@@ -14,8 +14,6 @@ import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
-import hermes_cli.kanban_db as _kb
-
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Attachment, Comment, Task
 
@@ -256,3 +254,32 @@ def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
         lines.append(f"comment from worker `{safe_author}` at {_ctx_stamp(c.created_at, now)}:")
         lines.append(_ctx_cap(c.body, _CTX_MAX_COMMENT_BYTES))
         lines.append("")
+
+
+def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
+    """Everything a worker should read about its task: header, body,
+    attachments, prior attempts, done-parent handoffs, the assignee's recent
+    work, comments. Lists are tail-capped and fields char-capped
+    (``_CTX_MAX_*``) so the prompt stays bounded on pathological boards.
+
+    Moved here from ``hermes_cli.kanban_db`` (the facade keeps the public entry
+    point): the rendering and its caps are this module's, so the whole
+    rendering lives with them."""
+    task = _kb.get_task(conn, task_id)
+    if not task:
+        raise ValueError(f"unknown task {task_id}")
+    # One clock reading so every relative age in this rendering agrees.
+    now = int(time.time())
+    lines: list[str] = []
+    _ctx_header(lines, task)
+    _ctx_attachments(lines, _kb.list_attachments(conn, task_id))
+    _ctx_prior_attempts(lines, conn, task_id, now)
+    _ctx_parent_results(lines, conn, task_id, now)
+    _ctx_role_history(lines, conn, task, now)
+    _ctx_comments(lines, _kb.list_comments(conn, task_id), now)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# Origin-resident helpers are reached late-bound via ``_kb`` (import-cycle
+# breaking) so monkeypatching ``kanban_db.<name>`` keeps working.
+from hermes_cli import kanban_db as _kb
