@@ -230,3 +230,106 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
+
+
+# --- t_33419128: every close path reads the completion contract ---
+
+@pytest.mark.platforms("linux")
+def test_archive_refuses_a_card_whose_own_contract_is_unsatisfied(github):
+    """archive_task used to close a card without reading its contract: the card's
+    own red evidence was archived silently (267 of the fleet's 285 'archived'
+    events carried no payload at all). It must refuse and name the criterion."""
+    with connect() as conn:
+        github.update(conclusion="failure")
+        tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo")
+        assert not kb.complete_task(conn, tid, result="done",
+                                    metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        assert kb.archive_task(conn, tid) is False
+        task = kb.get_task(conn, tid)
+        assert task.status != "archived"
+        assert task.last_failure_error and "failure" in task.last_failure_error
+        assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='archived'",
+                            (tid,)).fetchone()[0] == 0
+
+
+@pytest.mark.platforms("linux")
+def test_archive_runs_the_gate_for_a_card_it_never_gated(github):
+    """A card nobody ever gated is judged by the gate now: the close path runs it
+    itself, and the 'archived' event carries the verdict (it used to carry None)."""
+    with connect() as conn:
+        github.update(conclusion="success")
+        tid = kb.create_task(conn, title="Publish",
+                             completion_contract="https://github.com/acme/repo/pull/7")
+        assert kb.archive_task(conn, tid) is True
+        assert kb.get_task(conn, tid).status == "archived"
+        payload = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='archived'", (tid,)).fetchone()[0])
+        assert payload["classification"] == "success"
+        # The gate really ran: it left its receipt on the task.
+        assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='pr_acceptance'",
+                            (tid,)).fetchone()[0] == 1
+
+
+@pytest.mark.platforms("posix")
+def test_archive_closes_an_environment_failure_with_the_reason_on_the_event(tmp_path, monkeypatch):
+    """An environment failure (the assignee's gh login) is not a dead end: the card
+    still archives, and the 'archived' event says which classification and why —
+    without the trace the card would vanish as if it had been verified."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))  # any gh spawn would fail as infra
+    kb.init_db()
+    with connect() as conn:
+        tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo", assignee="ghost")
+        assert kb.archive_task(conn, tid) is True
+        assert kb.get_task(conn, tid).status == "archived"
+        payload = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='archived'", (tid,)).fetchone()[0])
+    assert payload["classification"] == "auth"
+    assert payload["reason"]
+
+
+@pytest.mark.platforms("linux")
+def test_archive_of_a_local_only_card_never_calls_gh(github):
+    """A local-only card has no contract to verify: it archives as before, and gh
+    is not called for it."""
+    with connect() as conn:
+        before = len(github["requests"])
+        tid = kb.create_task(conn, title="Local", completion_contract="local-only")
+        assert kb.archive_task(conn, tid) is True
+        assert kb.get_task(conn, tid).status == "archived"
+        assert len(github["requests"]) == before
+
+
+@pytest.mark.platforms("linux")
+def test_swarm_root_refuses_to_close_an_unsatisfied_contract(github):
+    """The swarm root closes through its own UPDATE (it must not call
+    complete_task), so it reads the contract itself: an unverified root stays
+    'blocked'. A local-only root (the production shape) is unaffected."""
+    from hermes_cli import kanban_swarm as ks
+    with connect() as conn:
+        tid = kb.create_task(conn, title="Swarm root", completion_contract="acme/repo")
+        conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (tid,))
+        conn.commit()
+        assert ks._activate_root_inline(conn, tid, summary="root", metadata={}) is False
+        assert kb.get_task(conn, tid).status == "blocked"
+        plain = kb.create_task(conn, title="Swarm root", completion_contract="local-only")
+        conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (plain,))
+        conn.commit()
+        assert ks._activate_root_inline(conn, plain, summary="root", metadata={}) is True
+        assert kb.get_task(conn, plain).status == "done"
+
+
+def test_the_documentation_placeholder_is_not_a_contract():
+    """OWNER/REPO is the documentation's placeholder: it names no repository, so a
+    card declaring it could never satisfy its contract (it was accepted, and
+    published as if it were a real repo). The refusal happens on insert."""
+    from hermes_cli.kanban_pr_acceptance import validate_contract
+    assert validate_contract("owner/repo") == "owner/repo"
+    assert validate_contract("https://github.com/acme/repo/pull/7")
+    for placeholder in ("OWNER/REPO", "https://github.com/OWNER/REPO/pull/123"):
+        with pytest.raises(ValueError, match="placeholder"):
+            validate_contract(placeholder)
+    kb.init_db()
+    with connect() as conn:
+        with pytest.raises(ValueError, match="placeholder"):
+            kb.create_task(conn, title="Publish", completion_contract="OWNER/REPO")
