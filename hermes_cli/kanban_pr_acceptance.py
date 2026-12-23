@@ -18,14 +18,82 @@ from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+# The placeholder the documentation uses. It names no repository, so a card that
+# declares it can never satisfy its contract: the shape is right, the place is
+# not. It is refused on insert, where the mistake is still cheap to fix.
+_PLACEHOLDER_REPO = "OWNER/REPO"
+
+# Classifications that mean the CARD is at fault (its own publication is
+# missing, or its checks are red/stale/pending) versus the ENVIRONMENT (the
+# assignee's gh login, or the API, refused the read). Every close path splits
+# on this: a card defect must not be closed silently, and an environment
+# failure must not become a dead end that hides the work.
+CARD_FAULT_CLASSIFICATIONS = frozenset({"missing", "failure", "stale", "pending"})
+ENVIRONMENT_CLASSIFICATIONS = frozenset({"auth", "infra"})
+
+
+def _is_placeholder(value: str) -> bool:
+    """True for the documentation's ``OWNER/REPO`` placeholder — bare, or inside a
+    PR URL. Case-sensitive: ``owner/repo`` is the shape of a real repository."""
+    match = _PR.fullmatch(value)
+    repo = match[1] if match else value
+    return repo == _PLACEHOLDER_REPO
 
 
 def validate_contract(value: str | None) -> str:
     if value is None or value == "local-only":
         return "local-only"
     if not isinstance(value, str) or not (_REPO.fullmatch(value) or _PR.fullmatch(value)):
-        raise ValueError("completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR URL")
+        raise ValueError(
+            "completion_contract must be local-only, an owner/repo pair, or an exact GitHub PR URL")
+    if _is_placeholder(value):
+        raise ValueError(
+            "completion_contract must name a real repository: OWNER/REPO is the "
+            "documentation's placeholder, not a repo")
     return value
+
+
+def unverified_receipt(detail: str | None = None) -> dict:
+    """The receipt of a contract nobody ever read: the publication is missing,
+    so the card was never verified. Same shape as a collected receipt."""
+    return {
+        "ok": False,
+        "classification": "missing",
+        "head_sha": None,
+        "pr_url": None,
+        "checks": [],
+        "detail": detail or "Supply metadata.published_pr matching the persisted completion contract.",
+        "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
+                    "Use kanban_block if human input is needed; receipts remain on the task event log.",
+    }
+
+
+def close_verdict(receipt: dict) -> str:
+    """What a close path may do with this receipt: ``close`` (the contract is
+    satisfied), ``close_with_reason`` (the environment refused the read — close,
+    but leave the trace) or ``refuse`` (the card's own evidence is missing or
+    red — do not close)."""
+    if receipt.get("ok"):
+        return "close"
+    classification = receipt.get("classification")
+    if classification in ENVIRONMENT_CLASSIFICATIONS:
+        return "close_with_reason"
+    if classification in CARD_FAULT_CLASSIFICATIONS:
+        return "refuse"
+    # An unknown classification is treated as a card defect: the safe default is
+    # not to close a card whose contract nobody could read.
+    return "refuse"
+
+
+def close_payload(receipt: dict | None) -> dict | None:
+    """Trace for the close event: which verdict closed the card, and why."""
+    if receipt is None:
+        return None
+    payload = {"classification": receipt.get("classification")}
+    detail = receipt.get("detail")
+    if detail:
+        payload["reason"] = detail
+    return payload
 
 
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
