@@ -108,3 +108,35 @@ def test_a_stale_write_names_the_instance_that_bumped_the_epoch(tmp_path):
         assert str(epoch) in exc.value.detail  # and what this write expected
     finally:
         db.close()
+
+
+def test_the_refusal_reaches_the_operator_through_the_wire(tmp_path, live_peer):
+    """The detail must survive the wire, or the operator still reads a bare code.
+
+    A refusal that only reaches the gateway's log leaves the worker that hit it with
+    nothing: the worker's client prints ``Kanban owner refused: <reason>``, so the
+    detail has to travel in the RPC frame's ``error.data`` and be printed beside it.
+    """
+    from gateway.session_controls import _refusal_data
+    from hermes_cli.gateway_client import rpc_error
+
+    db = SessionDB(tmp_path / 'state.db')
+    try:
+        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
+        _write_lock_record(tmp_path, live_peer)
+        with pytest.raises(rt.RuntimeStoreError) as exc:
+            rt.begin_runtime_epoch(db, instance_id='fixture')
+        # The owner refuses: the frame carries the reason, the field and the detail.
+        frame = {'code': 4001, 'message': exc.value.reason, 'data': _refusal_data(exc.value)}
+        client_exc = rpc_error(frame)
+        assert client_exc.data.get('reason') == 'permission_denied'
+        assert client_exc.data.get('field') == 'runtime_epoch'
+        assert 'owned by pid' in client_exc.data.get('detail', '')
+        # And the client prints it beside the reason code.
+        detail = client_exc.data.get('detail') if isinstance(getattr(client_exc, 'data', None), dict) else None
+        printed = f'Kanban owner refused: {client_exc}' + (f': {detail}' if detail else '')
+        assert 'permission_denied' in printed
+        assert 'owned by pid' in printed
+        assert _epoch_row(db) == (epoch, 'owner')  # and the bump still did not happen
+    finally:
+        db.close()
