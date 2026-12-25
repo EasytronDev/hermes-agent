@@ -84,6 +84,42 @@ def _record_kanban_budget_exhausted(
         )
 
 
+def _record_kanban_cost_exhausted(
+    kanban_task: str, spent_usd: float, cap_usd: float, logger: logging.Logger
+) -> None:
+    """Record a terminal ``timed_out`` outcome for a kanban worker out of SPEND.
+
+    The sibling of :func:`_record_kanban_budget_exhausted`: same routing (it counts
+    toward the consecutive-failure circuit breaker) and the same CAS idempotence, but
+    the copy names the SPEND ceiling, so a card that ran out of money is never read as
+    a card that ran out of turns (card t_32b4f1db).
+    """
+    try:
+        from hermes_cli import kanban_db_connect as _kbc
+        from hermes_cli import kanban_db_dispatch as _kbd
+        from hermes_cli.kanban_card_caps import cost_budget_message
+        _conn = _kbc.connect()
+        try:
+            _kbd._record_task_failure(
+                _conn,
+                kanban_task,
+                error=cost_budget_message(spent_usd, cap_usd),
+                outcome="timed_out",
+                release_claim=True,
+                end_run=True,
+                event_payload_extra={
+                    "cost_spent_usd": float(spent_usd), "cost_cap_usd": float(cap_usd),
+                },
+            )
+        finally:
+            with suppress(Exception):
+                _conn.close()
+    except Exception:
+        logger.warning(
+            "Failed to record cost-exhausted failure for task %s", kanban_task, exc_info=True
+        )
+
+
 def _drop_verification_continuation_scaffolding(messages) -> None:
     """Remove verification-continuation nudges in place; only the synthetic nudges carry
     these flags, so the real attempted final answer persisted to state.db survives."""
@@ -127,9 +163,13 @@ def _resolve_budget_fallback(
 ) -> tuple[Any, Any, bool, Any]:
     """Iteration-budget exhaustion. Returns ``(final_response, _turn_exit_reason,
     preserved_verification_fallback, interrupted)``."""
+    from hermes_cli.kanban_card_caps import COST_BUDGET_EXIT_REASON, COST_CAP_ATTR
     budget_exhausted = (
         api_call_count >= agent.max_iterations or agent.iteration_budget.remaining <= 0
     )
+    # A card's own SPEND ceiling is its own cause, never the turn ceiling's: the
+    # worker stopped because the card's money ran out (card t_32b4f1db).
+    cost_exhausted = str(_turn_exit_reason) == COST_BUDGET_EXIT_REASON
     preserved_verification_fallback = False
     if (
         final_response is None and budget_exhausted and not interrupted and not failed
@@ -177,7 +217,7 @@ def _resolve_budget_fallback(
     # close the parent's run and release its claim (#112817).
     _kanban_task = (
         os.environ.get("HERMES_KANBAN_TASK")
-        if budget_exhausted and is_dispatcher_owned_worker_context() else None
+        if (budget_exhausted or cost_exhausted) and is_dispatcher_owned_worker_context() else None
     )
     # If running as a kanban worker, signal the dispatcher that the worker could not complete (rather than
     # treating it as a protocol violation). This applies whether the user-facing fallback came from the
@@ -191,7 +231,17 @@ def _resolve_budget_fallback(
     # closed via ``_record_task_failure`` (compare-and-swap receipt path) which is a no-op if another path
     # closed it — the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``) guarantees idempotence.
     if _kanban_task:
-        _record_kanban_budget_exhausted(_kanban_task, api_call_count, agent.max_iterations, logger)
+        if cost_exhausted:
+            # The card ran out of MONEY, not turns: the recorded failure names the spend
+            # ceiling so the two causes never read alike on the card.
+            _record_kanban_cost_exhausted(
+                _kanban_task,
+                float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0),
+                float(getattr(agent, COST_CAP_ATTR, 0.0) or 0.0),
+                logger,
+            )
+        else:
+            _record_kanban_budget_exhausted(_kanban_task, api_call_count, agent.max_iterations, logger)
     return final_response, _turn_exit_reason, preserved_verification_fallback, interrupted
 
 

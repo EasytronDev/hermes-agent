@@ -360,13 +360,22 @@ def execute(frame, channel):
     controls = WorkerControls(channel, frame['route'])
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
+    # A card's own ceilings (tasks.max_iterations / tasks.max_cost_usd) travel the card's
+    # policy context (``policy.kanban_json``) — the same carrier ``goal_max_turns`` uses.
+    # The effective iteration bound is min(card, profile): the card may TIGHTEN the
+    # profile's bound, never raise it (card t_32b4f1db).
+    from hermes_cli.kanban_card_caps import (
+        apply_card_caps, card_caps_from_policy, effective_max_iterations,
+    )
+    card_caps = card_caps_from_policy(policy)
+    card_max_iterations = effective_max_iterations(policy.max_turns, card_caps.max_iterations)
     try:
         with policy_scope(policy):
             agent = _construct_agent(frame, AIAgent, policy, model=policy.model, provider=policy.provider, base_url=policy.base_url,
                 api_key=frame['api_key'], session_db=store, session_id=scope['session_id'],
                 # delegate_task stays offered: each child is reserved by the owner under this
                 # execution (agent/runtime_session_child.py) and retires with it.
-                enabled_toolsets=list(policy.toolsets), max_iterations=policy.max_turns,
+                enabled_toolsets=list(policy.toolsets), max_iterations=card_max_iterations,
                 reasoning_config=policy.reasoning_config,
                 # ``tool`` / ``oneshot`` are storage labels for a CLI-surface agent (session_policy.SURFACES).
                 platform=policy.platform if policy.source in ('tool', 'oneshot') else policy.source,
@@ -381,6 +390,10 @@ def execute(frame, channel):
                 tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
+            # Bind the card's ceilings to the running agent: the iteration bound is
+            # already min(card, profile) from the constructor, and this binds the SPEND
+            # ceiling the per-iteration check reads (card t_32b4f1db).
+            apply_card_caps(agent, card_caps)
             controls.agent = agent
             if controls.stopped.is_set():
                 from agent.interrupt_compat import request_hard_interrupt

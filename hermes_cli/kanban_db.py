@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- as 2 colunas de tecto por card (max_iterations/max_cost_usd) vivem na tabela tasks, ao lado das outras colunas do card; a logica do tecto esta' em hermes_cli/kanban_card_caps.py (card t_32b4f1db)
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
@@ -619,6 +620,13 @@ class Task:
     worker_pid: Optional[int] = None
     last_failure_error: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
+    # Per-card ceiling on the WORKER's tool-iteration budget (distinct from
+    # ``goal_max_turns`` below, which bounds the goal-loop judge's turns).
+    # NULL = the card declares no ceiling and the worker inherits the profile's
+    # cap; the effective cap is min(card, profile).
+    max_iterations: Optional[int] = None
+    # Per-card ceiling on the worker's estimated spend, in USD. NULL/0 = none.
+    max_cost_usd: Optional[float] = None
     last_heartbeat_at: Optional[int] = None
     current_run_id: Optional[int] = None
     workflow_template_id: Optional[str] = None
@@ -669,6 +677,7 @@ _TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expire
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
+    "max_iterations", "max_cost_usd",
     "current_step_key", "max_retries", "session_id", "completion_contract",
 )
 # Text columns where "" is stored/read as "not set".
@@ -855,6 +864,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Goal-loop turn budget for ``goal_mode`` workers. NULL = use the
     -- goals-engine default.
     goal_max_turns       INTEGER,
+    -- Per-card ceiling on the WORKER's tool-iteration budget (distinct from
+    -- ``goal_max_turns`` above, which bounds the goal-loop judge's turns).
+    -- NULL = the card declares no ceiling of its own and the worker inherits
+    -- the profile's cap; 0 = the card declares no ceiling either. The
+    -- EFFECTIVE cap is min(card, profile): a card can tighten the profile's
+    -- ceiling but never raise it, so the profile stays a protective ceiling.
+    max_iterations       INTEGER,
+    -- Per-card ceiling on the worker's estimated spend, in USD. NULL/0 = no
+    -- cost ceiling. Enforced BEFORE the next provider call, so it stops the
+    -- spend instead of merely reporting it after the fact.
+    max_cost_usd         REAL,
     -- Originating chat/agent session id when the task was created from
     -- inside an agent loop that propagated ``HERMES_SESSION_ID``. NULL
     -- for tasks created from the CLI, dashboard, or any path that doesn't
@@ -1168,6 +1188,8 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    max_iterations: Optional[int] = None,
+    max_cost_usd: Optional[float] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1175,7 +1197,10 @@ def create_task(
     forces ``triage``; ``initial_status="blocked"`` parks it for human ops.
     ``idempotency_key``: an existing non-archived task with the key is returned
     instead of a duplicate. ``max_runtime_seconds``: cap before the dispatcher
-    SIGTERMs and re-queues. ``model_override``/``provider_override`` pin the
+    SIGTERMs and re-queues. ``max_iterations``/``max_cost_usd``: per-card
+    ceilings on the worker's iteration budget and estimated spend (USD);
+    NULL/0 = no ceiling of its own, and the effective cap is min(card,
+    profile). ``model_override``/``provider_override`` pin the
     worker model (provider requires model); ``reasoning_effort`` is independent.
     ``creator_task_id``: inherit durable session/subscriptions independently of
     dependency edges; an explicit ``session_id`` still wins.
@@ -1267,8 +1292,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract,
+                        max_iterations, max_cost_usd
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1278,6 +1304,8 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        _opt_int(max_iterations),
+                        float(max_cost_usd) if max_cost_usd is not None else None,
                     ),
                 )
                 for pid in parents:
