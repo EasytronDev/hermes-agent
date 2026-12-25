@@ -678,6 +678,10 @@ def _billing_failure_result(
         "failure_reason": classified.reason.value,
         # Classifier's own retry verdict so the UI shows Retry only when a re-run can differ.
         "failure_retryable": bool(classified.retryable),
+        # A closed PLAN BALANCE (the provider named the remedy). The fleet
+        # breaker reads this to record the wall for the whole fleet — the plan
+        # is shared, so the card that found it did not find it for itself.
+        "closed_balance": bool((getattr(classified, "error_context", None) or {}).get("closed_balance")),
         "billing_unverified": unverified,
         "billing_block": _billing_block_dict(provider, base_url, model, guidance, unverified=unverified),
     }
