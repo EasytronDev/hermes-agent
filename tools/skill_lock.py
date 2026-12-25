@@ -126,6 +126,44 @@ def _hit(path: str, locked: list[tuple[str, str]], record: str, *, ancestor: str
     return None
 
 
+class PathPolicy:
+    """Decides whether a path a command writes to must be refused.
+
+    The locked-skill rule is the default policy; ``tools.write_safe_root`` subclasses it with
+    the profile's write-safe roots. The DECISION lives in the policy and the PARSING (which
+    paths a command writes) stays shared, so a second policy can never grow a second command
+    parser that drifts from the first.
+    """
+
+    def __init__(self, locked: list[tuple[str, str]] | None = None, record: str = "") -> None:
+        self.locked = locked or []
+        self.record = record
+
+    def refuse(self, path: str, *, ancestor: str = "") -> str | None:
+        """Refusal text when *path* must not be written."""
+        return _hit(path, self.locked, self.record, ancestor=ancestor)
+
+    def refuse_code(self, code: str, cwd: str) -> str | None:
+        """Refusal text for inline interpreter code that writes where the policy forbids."""
+        from hermes_constants import get_hermes_home
+        if cwd and (reason := self.refuse(cwd)):
+            return reason
+        home, hermes_home = os.path.expanduser("~"), str(get_hermes_home())
+        text = code.replace("$HERMES_HOME", hermes_home).replace("~", home)
+        skills_root = os.path.realpath(_skill_usage()._skills_dir())
+        if ".usage.json" in text:
+            return RECORD_REFUSAL
+        for name, root in self.locked:
+            rel = os.path.relpath(root, skills_root) if skills_root and _inside(root, skills_root) else ""
+            if root in text or (rel and f"skills/{rel}" in text) or f"skills/{os.path.basename(root)}" in text:
+                return skill_refusal(name)
+        return None
+
+    def probe_target(self) -> str | None:
+        """Path substituted for ``{}`` when judging the body of a ``find -exec``."""
+        return os.path.join(self.locked[0][1], "SKILL.md") if self.locked else None
+
+
 def path_refusal(paths: Iterable[str]) -> str | None:
     """write_file/patch guard: refusal text when any path lands in a locked skill or the lock record."""
     locked = locked_skill_dirs()
@@ -250,16 +288,16 @@ def _target_directory(args: list[str]) -> tuple[str | None, list[str]]:
 
 
 class _Scope:
-    """What a command is checked against: its working dir, the locked skills and the lock record."""
+    """What a command is checked against: its working dir and the write policy."""
 
-    def __init__(self, cwd: str, locked: list[tuple[str, str]], record: str, depth: int,
+    def __init__(self, cwd: str, policy: PathPolicy, depth: int,
                  env: dict[str, str] | None = None) -> None:
-        self.cwd, self.locked, self.record, self.depth = cwd, locked, record, depth
+        self.cwd, self.policy, self.depth = cwd, policy, depth
         self.env = env if env is not None else _shell_env()
 
     def hit(self, word: str, ancestor: str = "") -> str | None:
         return next((r for path in _expand(word, self.cwd, self.env)
-                     if (r := _hit(path, self.locked, self.record, ancestor=ancestor))), None)
+                     if (r := self.policy.refuse(path, ancestor=ancestor))), None)
 
     def first_hit(self, words: Iterable[str], ancestor: str = "") -> str | None:
         return next((r for w in words if (r := self.hit(w, ancestor))), None)
@@ -290,6 +328,95 @@ def _check_file_verbs(verb: str, args: list[str], scope: _Scope) -> str | None:
     return scope.hit(dest, ancestor="skills" if merges else "")
 
 
+# npm/make/dd/curl do not take their write target as a plain path operand, so the
+# tables above miss them: `npm install --prefix DIR`, `make -C DIR`, `dd of=FILE`,
+# `curl -o FILE`. Each names its own target; when the option is absent the write
+# lands in the working directory (npm/make) or nowhere at all (dd/curl write stdout).
+_NPM_VALUE_FLAGS = frozenset({
+    "--prefix", "--registry", "--userconfig", "--globalconfig", "--loglevel", "--cache",
+    "--workspace", "-w", "--tag", "--otp", "--save-prefix", "--before", "--proxy",
+    "--https-proxy", "--cafile", "--cert", "--key",
+})
+_NPM_WRITE_SUBCOMMANDS = frozenset({
+    "install", "i", "ci", "add", "uninstall", "remove", "rm", "update", "upgrade",
+    "link", "unlink", "dedupe", "prune", "rebuild", "run", "run-script", "exec",
+    "pack", "publish", "init",
+})
+# make's read-only modes: they print the recipe instead of running it.
+_MAKE_READ_ONLY_FLAGS = frozenset({
+    "-n", "--dry-run", "--just-print", "-q", "--question", "--version", "--help",
+})
+
+
+def _option_value(args: list[str], names: Iterable[str]) -> str | None:
+    """The value of the first of *names* (``--opt V`` or ``--opt=V``)."""
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+    return None
+
+
+def _npm_subcommand(args: list[str]) -> str:
+    """npm's subcommand: the first positional argument after the global flags."""
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg in _NPM_VALUE_FLAGS:
+            skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        return arg
+    return ""
+
+
+def _tool_write_target(verb: str, args: list[str], cwd: str) -> str | None:
+    """The path the verb writes into, or None when it writes no file.
+
+    npm/make fall back to the working directory (npm writes node_modules and the
+    lockfile there, make writes its targets there); dd/curl write stdout unless
+    they are given a target.
+    """
+    if verb == "dd":
+        return _option_value(args, ("of",))
+    if verb == "curl":
+        target = _option_value(args, ("--output", "-o"))
+        if target is None:
+            for arg in args:
+                if arg.startswith("-o") and not arg.startswith("--") and len(arg) > 2:
+                    return arg[2:]  # curl's glued -oFILE
+        if target is None and ("-O" in args or "--remote-name" in args):
+            return cwd  # the remote name lands in the working directory
+        if target == "-":
+            return None  # curl writes the body to stdout, not to a file
+        return target
+    if verb == "npm":
+        if _npm_subcommand(args) not in _NPM_WRITE_SUBCOMMANDS:
+            return None
+        target = _option_value(args, ("--prefix",))
+        if target is None and ("-g" in args or "--global" in args):
+            return os.path.expanduser("~")  # the global prefix lives under the home
+        return target if target is not None else cwd
+    if verb == "make":
+        if any(flag in args for flag in _MAKE_READ_ONLY_FLAGS):
+            return None
+        return _option_value(args, ("-C", "--directory")) or cwd
+    return None
+
+
+def _check_tool_writes(verb: str, args: list[str], scope: _Scope) -> str | None:
+    """npm/make/dd/curl: the write target is named by an option, not by an operand."""
+    target = _tool_write_target(verb, args, scope.cwd)
+    if target is None:
+        return None
+    return scope.hit(target)
+
+
 def _check_inplace(verb: str, args: list[str], scope: _Scope) -> str | None:
     if verb in _INPLACE_EDITORS and any(
             a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--") and "i" in a) for a in args):
@@ -318,10 +445,11 @@ def _check_find(verb: str, args: list[str], scope: _Scope) -> str | None:
     starts = list(itertools.takewhile(lambda a: not a.startswith("-"), args)) or ["."]
     writes = "-delete" in args
     for cmd in _find_exec_commands(args):
-        # Judge the executed command as if `{}` were a file in the locked skill.
-        probe = [w if w != "{}" else os.path.join(scope.locked[0][1], "SKILL.md") for w in cmd] if scope.locked else cmd
+        # Judge the executed command as if `{}` were a file the policy forbids writing.
+        probe_target = scope.policy.probe_target()
+        probe = [w if w != "{}" else probe_target for w in cmd] if probe_target else cmd
         writes = writes or (bool(probe) and _argv_refusal(
-            probe, scope.cwd, scope.locked, scope.record, scope.depth, scope.env) is not None)
+            probe, scope.cwd, scope.policy, scope.depth, scope.env) is not None)
     return scope.first_hit(starts, ancestor="any") if writes else None
 
 
@@ -336,7 +464,7 @@ def _check_git(verb: str, args: list[str], scope: _Scope) -> str | None:
         elif flag in ("-c", "--git-dir", "--work-tree") and rest:
             rest.pop(0)
     if rest and rest[0] in _GIT_MUTATIONS:
-        return _hit(where, scope.locked, scope.record, ancestor="any")
+        return scope.policy.refuse(where, ancestor="any")
     return None
 
 
@@ -351,7 +479,7 @@ def _check_extract(verb: str, args: list[str], scope: _Scope) -> str | None:
     extracting = verb == "unzip" or bundled or any(
         a == "--extract" or (a.startswith("-") and not a.startswith("--") and "x" in a) for a in args)
     # The archive's paths are unknown: extracting into a directory above the skill can overwrite it.
-    return _hit(dest, scope.locked, scope.record, ancestor="skills") if extracting else None
+    return scope.policy.refuse(dest, ancestor="skills") if extracting else None
 
 
 def _check_interpreter(verb: str, args: list[str], scope: _Scope) -> str | None:
@@ -361,50 +489,39 @@ def _check_interpreter(verb: str, args: list[str], scope: _Scope) -> str | None:
         if flag not in ("-c", "-e", "-E", "--eval", "-Command", "-r"):
             continue
         if verb in ("bash", "sh", "zsh", "dash", "ksh") and scope.depth < 3:
-            reason = _command_refusal(code, scope.cwd, scope.locked, scope.record, scope.depth + 1)
+            reason = _command_refusal(code, scope.cwd, scope.policy, scope.depth + 1)
         else:
-            reason = _code_refusal(code, scope.locked, scope.record, scope.cwd)
+            reason = _code_refusal(code, scope.policy, scope.cwd)
         if reason:
             return reason
     return None
 
 
-_ARGV_CHECKS = (_check_unlock, _check_file_verbs, _check_inplace, _check_find, _check_git,
-                _check_extract, _check_interpreter)
+_ARGV_CHECKS = (_check_unlock, _check_file_verbs, _check_tool_writes, _check_inplace,
+                _check_find, _check_git, _check_extract, _check_interpreter)
 
 
-def _argv_refusal(argv: list[str], cwd: str, locked, record, depth: int,
+def _argv_refusal(argv: list[str], cwd: str, policy, depth: int,
                   env: dict[str, str] | None = None) -> str | None:
-    scope = _Scope(cwd, locked, record, depth, env)
+    scope = _Scope(cwd, policy, depth, env)
     verb = os.path.basename(argv[0])
     return next((r for check in _ARGV_CHECKS if (r := check(verb, argv[1:], scope))), None)
 
 
-def _code_refusal(code: str, locked, record, cwd: str = "") -> str | None:
-    """Inline interpreter code that looks like it writes AND names a locked skill (or the record),
-    or runs with its working directory inside one (relative paths)."""
-    from hermes_constants import get_hermes_home
+def _code_refusal(code: str, policy, cwd: str = "") -> str | None:
+    """Inline interpreter code that looks like it writes AND lands where the policy forbids: in a
+    locked skill (or the lock record), or — for the write-safe-root policy — outside the roots
+    the profile declared."""
     if not _WRITEISH_CODE.search(code):
         return None
-    if cwd and (reason := _hit(cwd, locked, record)):
-        return reason
-    home, hermes_home = os.path.expanduser("~"), str(get_hermes_home())
-    text = code.replace("$HERMES_HOME", hermes_home).replace("~", home)
-    skills_root = os.path.realpath(_skill_usage()._skills_dir())
-    if ".usage.json" in text:
-        return RECORD_REFUSAL
-    for name, root in locked:
-        rel = os.path.relpath(root, skills_root) if skills_root and _inside(root, skills_root) else ""
-        if root in text or (rel and f"skills/{rel}" in text) or f"skills/{os.path.basename(root)}" in text:
-            return skill_refusal(name)
-    return None
+    return policy.refuse_code(code, cwd)
 
 
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 
 
-def _command_refusal(command: str, cwd: str, locked, record, depth: int = 0) -> str | None:
-    if "<<" in command and (reason := _code_refusal(command, locked, record, cwd)):
+def _command_refusal(command: str, cwd: str, policy, depth: int = 0) -> str | None:
+    if "<<" in command and (reason := _code_refusal(command, policy, cwd)):
         return reason  # heredoc-fed interpreter body
     env = _shell_env()
     subshells: list[str] = []  # cwd to restore when each ( ... ) closes
@@ -417,12 +534,12 @@ def _command_refusal(command: str, cwd: str, locked, record, depth: int = 0) -> 
             argv = []
         for target in targets:
             if reason := next((r for path in _expand(target, cwd, env)
-                               if (r := _hit(path, locked, record))), None):
+                               if (r := policy.refuse(path))), None):
                 return reason
         argv = _strip_wrappers(argv)
         if argv and argv[0] in ("cd", "pushd") and len(argv) > 1:
             cwd = _expand(argv[1], cwd, env)[0]
-        elif argv and (reason := _argv_refusal(argv, cwd, locked, record, depth, env)):
+        elif argv and (reason := _argv_refusal(argv, cwd, policy, depth, env)):
             return reason
         for ch in separator:
             if ch == "(":
@@ -438,4 +555,14 @@ def command_refusal(command: str, cwd: str) -> str | None:
     locked = locked_skill_dirs()
     if not locked:
         return None
-    return _command_refusal(command, cwd or os.getcwd(), locked, _record_path())
+    return _command_refusal(command, cwd or os.getcwd(), PathPolicy(locked, _record_path()))
+
+
+def command_refusal_for(command: str, cwd: str, policy: PathPolicy) -> str | None:
+    """terminal guard: refusal text when *command* writes where *policy* forbids.
+
+    Same command parser as the locked-skill guard, a different write policy (see
+    ``tools.write_safe_root``): the DECISION belongs to the policy, the PARSING of what a
+    command writes stays shared, so the two guards can never disagree about a redirect.
+    """
+    return _command_refusal(command, cwd or os.getcwd(), policy)
