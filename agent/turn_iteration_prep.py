@@ -399,6 +399,24 @@ def begin_iteration(
             )
         return _verdict("break")
 
+    # A card's own spend ceiling (tasks.max_cost_usd) stops the worker BEFORE the next
+    # provider call: a ceiling reported only after the money is spent is not a ceiling
+    # (card t_32b4f1db).
+    from hermes_cli.kanban_card_caps import (
+        COST_BUDGET_EXIT_REASON, COST_CAP_ATTR, cost_cap_exceeded,
+    )
+    _spent_usd = getattr(agent, "session_estimated_cost_usd", 0.0)
+    if cost_cap_exceeded(_spent_usd, getattr(agent, COST_CAP_ATTR, None)):
+        _turn_exit_reason = COST_BUDGET_EXIT_REASON
+        if not agent.quiet_mode:
+            agent._safe_print(
+                f"\n⚠️  Cost budget exhausted (US${float(_spent_usd):.4f}"
+                f"/US${float(getattr(agent, COST_CAP_ATTR, 0.0)):.4f}) — stopping the tool "
+                "loop before the next provider call.",
+                diagnostic=True,
+            )
+        return _verdict("break")
+
     api_call_count += 1
     agent._api_call_count = api_call_count
     agent._touch_activity(f"starting API call #{api_call_count}")
