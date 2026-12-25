@@ -27,6 +27,13 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from hermes_cli.kanban_db_dispatch_caps import (
+    _connection_db_path,
+    configured_max_in_progress,
+    count_running_other_boards,
+    count_running_tasks,
+    count_running_tasks_other_boards,
+)
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
 if TYPE_CHECKING:
@@ -163,9 +170,16 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     CLI daemon and the embedded gateway dispatcher, which otherwise report a
     bare zero-spawn count while ``hermes kanban tail`` is the only place the
     guard reason is written (#111910).
+
+    The per-profile cap contributes ``per_profile_capped=<profile>:<count>``
+    per profile — the count is the CROSS-BOARD running count (this board plus
+    every other board's), because the cap bounds the profile, not the board.
+    Naming only the profile would hide the fan-out the cap is refusing; naming
+    only a board-local count would understate it.
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
+    per_profile: dict[str, int] = {}
     for res in results:
         if res is None:
             continue
@@ -177,9 +191,19 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
+        for _task_id, assignee, running in res.skipped_per_profile_capped:
+            # Keep the highest count seen for the profile: the cap compares
+            # against the running count at the moment it refused the spawn.
+            prev = per_profile.get(assignee, 0)
+            if running > prev:
+                per_profile[assignee] = running
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
+    parts.extend(
+        f"per_profile_capped={assignee}:{running}"
+        for assignee, running in sorted(per_profile.items())
+    )
     return ", ".join(parts)
 
 
@@ -1917,6 +1941,10 @@ def derive_default_max_in_progress(sample: Optional[Mapping[str, Any]] = None) -
     ``clamp(MemTotal / MEMORY_GUARD_MB_PER_WORKER, FLOOR, CEILING)``. Returns
     ``None`` (no cap) when total memory is unknown, so macOS/Windows dev
     machines are unaffected.
+
+    Stays in the facade: it reads ``_system_memory_sample``, which the
+    conftest and the tests patch on THIS module — a sibling that read the
+    defining module would silently miss that patch (see root AGENTS.md).
     """
     if sample is None:
         sample = _system_memory_sample()
@@ -1935,80 +1963,6 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     if configured is not None:
         return configured
     return derive_default_max_in_progress()
-
-
-def configured_max_in_progress() -> Optional[int]:
-    """Read ``kanban.max_in_progress`` from config, or None when unset/invalid.
-
-    Shared so every dispatch entry point agrees on "explicitly configured": a
-    positive integer wins, anything else falls through to the derived default.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly() or {}).get("kanban", {}).get("max_in_progress")
-    except Exception:
-        return None
-    if raw is None:
-        return None
-    try:
-        ival = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return ival if ival >= 1 else None
-
-
-def count_running_tasks(conn: sqlite3.Connection) -> int:
-    """Number of tasks in ``status='running'``.
-
-    Used by the multi-board sweep to count OTHER boards' workers against the
-    host-level budget — the memory-derived cap bounds the machine, not the
-    board. Fails open to 0 so a broken board doesn't brick dispatch on healthy ones.
-    """
-    try:
-        return int(
-            conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
-        )
-    except Exception:
-        return 0
-
-
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
-    """Total ``running`` tasks across every board EXCEPT ``board``.
-
-    Caps bound the HOST, but each board's tick only sees its own DB; without
-    this a derived cap of N gets multiplied by the number of active boards.
-    Boards are matched by resolved DB path, so ``HERMES_KANBAN_DB`` (pins every
-    board to one file) yields 0. Fails open per board.
-    """
-    try:
-        current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
-    except Exception:
-        current_path = None
-    try:
-        boards = _kb.list_boards(include_archived=False)
-    except Exception:
-        return 0
-    total = 0
-    for meta in boards:
-        slug = meta.get("slug") or _kb.DEFAULT_BOARD
-        try:
-            path = _kb.kanban_db_path(board=slug).expanduser()
-            resolved = str(path.resolve())
-            if current_path is not None and resolved == current_path:
-                continue
-            if not path.exists():
-                continue
-            other = _kbc.connect(board=slug)
-            try:
-                total += count_running_tasks(other)
-            finally:
-                with contextlib.suppress(Exception):
-                    other.close()
-        except Exception:
-            continue
-    return total
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
@@ -2299,6 +2253,7 @@ def _tick_spawn_budget(
     max_spawn: Optional[int],
     max_in_progress: Optional[int],
     board: Optional[str],
+    other_boards: Optional[tuple[int, dict[str, int]]] = None,
 ) -> tuple[bool, Optional[int]]:
     """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
 
@@ -2307,6 +2262,10 @@ def _tick_spawn_budget(
     by N every tick. ``max_in_progress`` is a HOST-level cap: running workers on
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
+
+    ``other_boards`` is the cross-board walk result ``(total, per_assignee)``,
+    passed in when the caller already paid for it so both caps read one walk
+    instead of two. ``None`` -> walk here.
     """
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
@@ -2323,7 +2282,9 @@ def _tick_spawn_budget(
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
-        total_running = running_count + count_running_tasks_other_boards(board)
+        if other_boards is None:
+            other_boards = count_running_other_boards(board)
+        total_running = running_count + other_boards[0]
         if total_running >= max_in_progress:
             return False, None
         remaining = max_in_progress - total_running
@@ -2437,8 +2398,19 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # ONE cross-board walk per tick, shared by the host-level cap and the
+    # per-profile cap. Both bound the HOST, and both would otherwise open a
+    # connection to every other board on every tick. The walk excludes the DB
+    # this connection actually has open, so the current board is never
+    # counted twice (once locally, once as "another board").
+    other_boards: tuple[int, dict[str, int]] = (0, {})
+    if max_in_progress is not None or max_in_progress_per_profile is not None:
+        other_boards = count_running_other_boards(
+            board, current_path=_connection_db_path(conn),
+        )
     may_spawn, spawn_budget = _tick_spawn_budget(
-        conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
+        conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress,
+        board=board, other_boards=other_boards,
     )
     if not may_spawn:
         return result
@@ -2467,6 +2439,15 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
+        # The cap bounds a PROFILE, not a board. A profile's quota / browser
+        # pool is consumed by its workers wherever they run, so workers on
+        # OTHER boards must count against it too — else the cap multiplies by
+        # the number of active boards (the same fan-out the host-level cap
+        # already refuses). Counted the same way as the global cap: the
+        # current board's rows come from the local connection, the other
+        # boards' from the cross-board walk.
+        for assignee, n in other_boards[1].items():
+            per_profile_running[assignee] = per_profile_running.get(assignee, 0) + n
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
