@@ -704,6 +704,65 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_digest(args: argparse.Namespace) -> int:
+    """One grouped digest of the cards waiting on the owner.
+
+    The digest is the *surface* for a question that waits on a human: the
+    cards stay blocked and stay the owner's to unblock, but the owner sees
+    them grouped, one line per card, instead of the same question repeated
+    one card at a time.
+    """
+    from hermes_cli import kanban_db_owner_digest as kdig
+
+    hours = int(getattr(args, "hours", 48) or 48)
+    with kbc.connect_closing() as conn:
+        digest = kdig.build_digest(conn, deadline_hours=hours)
+
+    groups = list(digest.groups)
+    if not getattr(args, "all", False):
+        groups = [g for g in groups if not g.asked]
+
+    if getattr(args, "json", False):
+        _print_json({
+            "cards": sum(len(g.cards) for g in groups),
+            "groups": [
+                {
+                    "key": g.key,
+                    "title": g.title,
+                    "asked": g.asked,
+                    "cards": [
+                        {
+                            "task_id": c.task_id,
+                            "title": c.title,
+                            "priority": c.priority,
+                            "waited_seconds": c.waited_seconds,
+                            "deadline_at": c.deadline_at,
+                            "overdue": c.overdue,
+                        }
+                        for c in g.cards
+                    ],
+                }
+                for g in groups
+            ],
+        })
+        return 0
+
+    if not groups:
+        print("Nenhum card a espera do dono.")
+        return 0
+    print(f"Cards a espera do dono: {sum(len(g.cards) for g in groups)} "
+          f"em {len(groups)} pergunta(s)")
+    for group in groups:
+        label = group.title or group.key or "(sem titulo)"
+        state = "ja perguntado" if group.asked else "A RESPONDER"
+        print(f"- {label}  [{len(group.cards)} card(s) · {state}]")
+        for card in sorted(group.cards, key=lambda c: -(c.waited_seconds or 0.0)):
+            waited = kdig._format_wait(card.waited_seconds)
+            mark = "VENCIDO" if card.overdue else "a espera"
+            print(f"    {card.task_id} · {waited} · {mark} · prio={card.priority}")
+    return 0
+
+
 def _cmd_link(args: argparse.Namespace) -> int:
     # A worker linking its own running card (dependency-block handoff) proves
     # ownership with its run id; linking a foreign task never needs one.
@@ -1323,6 +1382,7 @@ _HANDLERS = {
     "assign": _cmd_assign, "set-model": _cmd_set_model,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
+    "digest": _cmd_digest, "owner-digest": _cmd_digest,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
