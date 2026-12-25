@@ -418,6 +418,10 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
     return int(value) if value is not None else default
 
 
+def _opt_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    return float(value) if value is not None else default
+
+
 _TASK_FIELDS = tuple(
     "id title body assignee status tenant priority workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
@@ -1112,6 +1116,14 @@ def _handle_create(args: dict, **kw) -> str:
         _parse_bool_arg(args, "goal_mode"))
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
+    # A card's own worker ceilings (card t_32b4f1db). A non-positive value would store a
+    # cap that never applies, so refuse it here instead of writing a silent no-op.
+    max_iterations = _opt_int(args.get("max_iterations"))
+    _check(max_iterations is None or max_iterations >= 1,
+           "max_iterations must be >= 1 (omit it for no ceiling of its own)")
+    max_cost_usd = _opt_float(args.get("max_cost_usd"))
+    _check(max_cost_usd is None or max_cost_usd > 0,
+           "max_cost_usd must be > 0 (omit it for no ceiling of its own)")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
@@ -1145,6 +1157,7 @@ def _handle_create(args: dict, **kw) -> str:
             model_override=model_override, provider_override=provider_override,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
+            max_iterations=max_iterations, max_cost_usd=max_cost_usd,
             initial_status=str(args.get("initial_status") or "running"),
             created_by=_persisted_identity(), session_id=session_id)
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)

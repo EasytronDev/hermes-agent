@@ -360,6 +360,17 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+    # A card's own worker ceilings (card t_32b4f1db). 0/None would mean "no ceiling of its
+    # own", which is what omitting the flag already says: reject it here rather than
+    # silently storing a cap that never applies.
+    max_iterations = getattr(args, "max_iterations", None)
+    if max_iterations is not None and max_iterations < 1:
+        return _err(f"kanban: --max-iterations must be >= 1 (got {max_iterations}); "
+                    "omit it for no ceiling of its own.", 2)
+    max_cost_usd = getattr(args, "max_cost_usd", None)
+    if max_cost_usd is not None and max_cost_usd <= 0:
+        return _err(f"kanban: --max-cost-usd must be > 0 (got {max_cost_usd}); "
+                    "omit it for no ceiling of its own.", 2)
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -374,6 +385,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
+            max_iterations=max_iterations, max_cost_usd=max_cost_usd,
             initial_status=getattr(args, "initial_status", "running"),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),

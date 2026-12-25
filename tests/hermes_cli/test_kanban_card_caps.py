@@ -13,12 +13,17 @@ money must never read as a card that stopped for turns.
 from __future__ import annotations
 
 import json
+import os
+import re
+import threading
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from hermes_cli import kanban as kc
 from hermes_cli import kanban_card_caps as caps
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc

@@ -458,6 +458,17 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "dispatcher SIGTERMs the worker and re-queues the "
                 "task with outcome='timed_out'."
         )),
+        "max_iterations": _prop("integer", (
+                "Per-card ceiling on the worker's tool-calling iterations. The effective "
+                "ceiling is min(card, profile): the card can TIGHTEN the profile's bound, "
+                "never raise it. Must be >= 1; omit for no ceiling of its own."
+        )),
+        "max_cost_usd": _prop("number", (
+                "Per-card ceiling on the worker's estimated spend, in USD. The worker stops "
+                "BEFORE the next provider call once the ceiling is reached, so the card's "
+                "recorded failure names the spend ceiling. Must be > 0; omit for no ceiling "
+                "of its own."
+        )),
         "initial_status": {
             "type": "string",
             "enum": ["running", "blocked"],
