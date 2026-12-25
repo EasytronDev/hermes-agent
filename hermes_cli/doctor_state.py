@@ -263,6 +263,7 @@ def _check_scratch_dir(hermes_home: Path, _DHH: str) -> None:
     scratch = get_scratch_dir(hermes_home, prune=False)
     size = _human_bytes(scratch_dir_usage_bytes(scratch))
     check_ok(f"{_DHH}/cache/scratch/ is the scratch dir (TMPDIR; {size}, entries pruned after {SCRATCH_MAX_IDLE_HOURS}h idle)")
+    _check_scratch_guard(scratch, _DHH)
     from hermes_constants_scratch_stuck import removal_hint, stuck_entries
     for entry in stuck_entries(scratch):
         check_warn(f"{_DHH}/cache/scratch/{entry.name}/ holds files you may not delete, so the prune skips it — {removal_hint(entry)}")
@@ -275,6 +276,33 @@ def _check_scratch_dir(hermes_home: Path, _DHH: str) -> None:
     tmpdir = os.environ.get("TMPDIR", "")
     if tmpdir and tmpdir != os.environ.get(SCRATCH_DIR_MARKER_ENV, ""):
         check_info(f"TMPDIR={tmpdir} is set by you or the OS, so Hermes leaves it alone")
+
+
+def _check_scratch_guard(scratch: Path, _DHH: str) -> None:
+    """Report the verdict of the last scratch guard pass.
+
+    The idle prune cannot see a runaway (a file that is still growing has a fresh mtime), so
+    the pass also measures the size of every entry and the usage of the volume. That verdict
+    is the only place the operator learns about it before the disk is full, so it is shown
+    here — and "I could not measure it" is a warning, never a pass.
+    """
+    from hermes_constants_scratch_guard import guard_state_file, read_guard_state
+    state = read_guard_state(guard_state_file(scratch))
+    if state is None:
+        check_info(f"{_DHH}/cache/scratch/ has no guard state yet — the hourly prune writes it")
+        return
+    if state.ok:
+        check_ok(f"{_DHH}/cache/scratch/ guard: size and disk usage both OK"
+                 + (f" (volume at {state.disk_used_percent:.1f}% used)"
+                    if state.disk_used_percent is not None else ""))
+        return
+    detail = []
+    if state.size != "ok":
+        detail.append(f"size guard {state.size}")
+    if state.disk != "ok":
+        percent = f"{state.disk_used_percent:.1f}% used" if state.disk_used_percent is not None else "usage unknown"
+        detail.append(f"disk guard {state.disk} ({percent})")
+    check_warn(f"{_DHH}/cache/scratch/ guard: {', '.join(detail)} — see logs/scratch-guard.json")
 
 
 def _session_count(state_db_path: Path):
