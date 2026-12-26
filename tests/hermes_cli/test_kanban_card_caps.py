@@ -259,3 +259,95 @@ def test_ct5_the_ceiling_is_the_minimum_of_card_and_profile(recorded_failure):
     error = _error_text(recorded_failure)
     assert "300" in error
     assert "500" not in error
+
+
+# ===========================================================================
+# C1 — the DECLARATION SURFACE. A card declares its ceilings through a
+# surface a human or a model actually uses (the CLI, the MCP tool), and the
+# ceilings are read back from the board: a cap that dies at the boundary is
+# a cap that never exists.
+# ===========================================================================
+
+
+def _cli_args(argv):
+    """Parse 'hermes kanban create ...' through the REAL parser."""
+    import argparse
+
+    root = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(root.add_subparsers())
+    return root.parse_args(["kanban", "create", *argv])
+
+
+def _cli_create(argv):
+    """Run the REAL 'hermes kanban create' command line."""
+    return kc._cmd_create(_cli_args(argv))
+
+
+def test_the_cli_parser_exposes_both_ceiling_flags():
+    """The flags exist on the surface that declares a card's ceilings."""
+    args = _cli_args(["capped", "--max-iterations", "7", "--max-cost-usd", "1.25"])
+    assert args.max_iterations == 7
+    assert args.max_cost_usd == 1.25
+
+
+def test_the_cli_surface_writes_the_ceilings_and_they_read_back(kanban_home, tmp_path):
+    """'hermes kanban create --max-iterations/--max-cost-usd' persists both
+    ceilings, and they come back off the board the command wrote to."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    rc = _cli_create([
+        "capped-card", "--assignee", "default",
+        "--max-iterations", "7", "--max-cost-usd", "1.25",
+        "--workspace", f"dir:{workspace}",
+    ])
+    assert rc == 0
+
+    with kbc.connect() as conn:
+        cards = [t for t in kb.list_tasks(conn) if t.title == "capped-card"]
+    assert len(cards) == 1
+    card = cards[0]
+    assert card.max_iterations == 7
+    assert card.max_cost_usd == 1.25
+
+
+def test_the_cli_surface_leaves_the_ceilings_unset_when_not_declared(kanban_home, tmp_path):
+    """Omitting the flags means 'no ceiling of its own' — not a zero cap."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    rc = _cli_create([
+        "plain-card", "--assignee", "default", "--workspace", f"dir:{workspace}",
+    ])
+    assert rc == 0
+
+    with kbc.connect() as conn:
+        card = next(t for t in kb.list_tasks(conn) if t.title == "plain-card")
+    assert card.max_iterations is None
+    assert card.max_cost_usd is None
+
+
+def test_the_mcp_tool_surface_writes_the_ceilings_and_they_read_back(kanban_home):
+    """The MCP 'kanban_create' tool carries the same two ceilings, and they
+    survive the tool boundary too."""
+    from tools import kanban_tools as kt
+
+    payload = json.loads(kt._handle_create({
+        "title": "mcp-capped", "assignee": "default",
+        "max_iterations": 7, "max_cost_usd": 1.25,
+    }))
+    assert payload["ok"] is True
+
+    with kbc.connect() as conn:
+        card = kb.get_task(conn, payload["task_id"])
+    assert card.max_iterations == 7
+    assert card.max_cost_usd == 1.25
+
+
+def test_the_mcp_schema_declares_both_ceilings():
+    """The tool schema a model reads advertises the two ceilings."""
+    from tools.kanban_tools_schemas import KANBAN_CREATE_SCHEMA
+
+    properties = KANBAN_CREATE_SCHEMA["parameters"]["properties"]
+    assert properties["max_iterations"]["type"] == "integer"
+    assert properties["max_cost_usd"]["type"] == "number"
