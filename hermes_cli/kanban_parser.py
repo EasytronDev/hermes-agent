@@ -185,6 +185,15 @@ _SPECS = [
              help="Per-task runtime cap. Accepts seconds (300) or durations (90s, "
                   "30m, 2h, 1d). When exceeded, the dispatcher SIGTERMs (then "
                   "SIGKILLs) the worker and re-queues the task."),
+        _arg("--max-iterations", type=int, metavar="N",
+             help="Per-card ceiling on the worker's tool-calling iterations. The effective "
+                  "ceiling is min(card, profile): the card can TIGHTEN the profile's bound, "
+                  "never raise it. Must be >= 1; omit it for no ceiling of its own."),
+        _arg("--max-cost-usd", type=float, metavar="USD",
+             help="Per-card ceiling on the worker's estimated spend, in USD. The worker stops "
+                  "BEFORE the next provider call once the ceiling is reached, so the card's "
+                  "recorded failure names the spend ceiling. Must be > 0; omit it for no "
+                  "ceiling of its own."),
         _arg("--created-by", default="user", help="Author name recorded on the task (default: user)"),
         _arg("--skill", action="append", default=[], dest="skills",
              help="Skill to force-load into the worker (repeatable). The kanban "

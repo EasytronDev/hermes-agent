@@ -19,6 +19,9 @@ _TASK_DICT_FIELDS = (
     "created_by", "created_at", "started_at", "completed_at", "result",
     "skills", "max_runtime_seconds", "max_retries", "model_override", "provider_override",
     "session_id", "workflow_template_id", "current_step_key", "completion_contract", "last_failure_error",
+    # A card's own worker ceilings (card t_32b4f1db): readable back so a declared cap
+    # is observable on the surface that declared it.
+    "max_iterations", "max_cost_usd",
 )
 _SHOW_RUN_FIELDS = (
     "id", "profile", "step_key", "status", "outcome", "summary", "error",
