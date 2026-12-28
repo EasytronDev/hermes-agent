@@ -146,22 +146,90 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
     lines.append("")
 
 
+def _ctx_is_informative(run) -> bool:
+    """Does this closed run carry anything the next worker can use?
+
+    INFORMATIVE means a non-empty ``summary`` OR a ``metadata.worker_output``.
+    Those are the only two fields a run leaves behind for its successor: the
+    dispatcher writes ``worker_output`` when it reaps a dead worker
+    (``kanban_db_dispatch._classify_dead_worker``) and the summary is written on
+    close (``kanban_db.record_handoff``). A ``rate_limited`` run's ``error`` is
+    the same pid and the same exit code repeated — it is noise, not content.
+
+    ``run.metadata`` is already a decoded dict (``Run.from_row``), so a plain
+    ``.get`` is the normal path; the str branch covers a raw JSON string.
+    """
+    if (run.summary or "").strip():
+        return True
+    md = run.metadata
+    if isinstance(md, str):
+        try:
+            md = json.loads(md)
+        except ValueError:
+            # A malformed metadata string is not content: it carries no
+            # worker_output, so the run is not informative.
+            md = {}
+    if not isinstance(md, dict):
+        return False
+    return bool(md.get("worker_output"))
+
+
+def _ctx_empty_note(empty: list, now: int) -> str:
+    """One line for the runs that carried nothing.
+
+    Those runs are the quota wall: the same pid and the same exit code,
+    repeated. They used to fill the whole window and push every earlier piece
+    of real work out of the next worker's reach; now they take no slot and are
+    summarised here with their count and the interval they span.
+    """
+    n = len(empty)
+    first_ts = _ctx_stamp(empty[0].started_at, now)
+    last_ts = _ctx_stamp(empty[-1].started_at, now)
+    span = f"between {first_ts} and {last_ts}"
+    if n == 1:
+        return f"_ctx_note_: 1 previous attempt with no result (quota wall) {span}_"
+    return (
+        f"_ctx_note_: {n} previous attempts with no result (quota wall) {span}_"
+    )
+
+
 def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
-    """Closed runs on this task (the active run is this worker), newest
-    ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
+    """Closed runs on this task (the active run is this worker).
+
+    The window is filled by CONTENT, not by recency: the newest
+    ``_CTX_MAX_PRIOR_ATTEMPTS`` INFORMATIVE runs are shown in full, and the runs
+    that carry nothing are aggregated into a single marker line instead of
+    taking slots. A card whose last ten attempts were all quota walls used to
+    hide every earlier piece of real work from the next worker; now the worker
+    sees the work and one line saying how many empty attempts preceded it.
+    """
     all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
-    shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
-    if not shown:
+    informative = [r for r in all_prior if _ctx_is_informative(r)]
+    empty = [r for r in all_prior if not _ctx_is_informative(r)]
+    shown = informative[-_CTX_MAX_PRIOR_ATTEMPTS:]
+    if not shown and not empty:
         return
-    first_shown_idx = len(all_prior) - len(shown) + 1
     lines.append("## Prior attempts on this task")
+    if empty:
+        lines.append(_ctx_empty_note(empty, now))
+    omitted_note = None
+    if len(informative) > len(shown):
+        omitted_note = (
+            f"_({len(informative) - len(shown)} earlier informative attempts omitted; "
+            f"showing the most recent {len(shown)})_"
+        )
     if omitted_note:
         lines.append(omitted_note)
-    for offset, run in enumerate(shown):
+    # Each attempt keeps its TRUE index in the full history, so the worker can
+    # still correlate this block with the board's own attempt list
+    # (``### Attempt N``) even though the empty runs no longer take slots.
+    shown_ids = {r.id for r in shown}
+    indexed = [(idx, r) for idx, r in enumerate(all_prior, start=1) if r.id in shown_ids]
+    for attempt_no, run in indexed:
         profile = run.profile or "(unknown)"
         outcome = run.outcome or run.status
         lines.append(
-            f"### Attempt {first_shown_idx + offset} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
+            f"### Attempt {attempt_no} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
         )
         if run.summary and run.summary.strip():
             lines.append(_ctx_cap(run.summary))
