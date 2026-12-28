@@ -7,12 +7,14 @@ someone runs ``git worktree prune``. Both are reaped here, right before ``rmtree
 
 A process Hermes itself started is never an orphan, though: an idle entry a registered live
 process still works inside is kept, not reaped (#132401). Ownership comes from the two
-registries Hermes writes, not from a marker file a lane must remember to drop.
+registries Hermes writes, not from a marker file a lane must remember to drop — and from the
+OWNER each registry records: a process whose owner is alive is protected, and only a process
+whose owner is PROVABLY gone is an orphan (``hermes_constants_scratch_owner``). "Registered"
+alone is not enough: the background command of a dead worker session is registered too.
 """
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import shutil
@@ -22,6 +24,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import hermes_constants_scratch_guard as guard
+import hermes_constants_scratch_owner as owner
 import hermes_constants_scratch_stuck as stuck
 
 logger = logging.getLogger(__name__)
@@ -239,51 +242,7 @@ def _own_lineage() -> set[int] | None:
     return pids
 
 
-def _registered_live_pids(home: Path) -> set[int]:
-    """Live pids Hermes registered for *home*: the machine spawn ledger (every long-lived entry
-    point and MCP helper, ``hermes_cli.process_identity``) and the background-process checkpoint
-    (``tools.process_registry``, ``processes.json``). A recorded start time that no longer
-    matches is a reused pid, not ownership."""
-    import psutil
-
-    from hermes_cli.process_identity import entry_still_running, spawner_is_dead
-    from hermes_constants import get_default_hermes_root
-
-    root = get_default_hermes_root(home=home)
-    sources = [(root / "spawn-ledger.json", "create_time")]
-    sources += [(base / "processes.json", "host_start_time") for base in {home, root}]
-    pids: set[int] = set()
-    for path, stamp_key in sources:
-        try:
-            entries = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        for entry in entries if isinstance(entries, list) else []:
-            pid, stamp = (entry.get("pid"), entry.get(stamp_key)) if isinstance(entry, dict) else (None, None)
-            if not isinstance(pid, int) or pid <= 0 or entry.get("pid_scope", "host") != "host":
-                continue
-            # An MCP helper whose recorded spawner is provably gone is an orphan, not owned: the
-            # rule reap_orphaned_mcp_helpers applies. Long-lived entry points (gateway, serve) that
-            # outlive their launcher stay owned; an unprovable spawner keeps ownership.
-            if entry.get("purpose") == "mcp-helper" and spawner_is_dead(entry) is True:
-                continue
-            try:
-                if stamp_key == "create_time":
-                    alive = entry_still_running(entry)  # boot ticks survive a clock step
-                elif stamp is None:
-                    alive = psutil.pid_exists(pid)
-                else:
-                    from gateway.status import get_process_start_time
-
-                    alive = get_process_start_time(pid) == stamp
-            except (psutil.Error, OSError, TypeError, ValueError):
-                continue
-            if alive:
-                pids.add(pid)
-    return pids
-
-
-def _owned_by_hermes(proc, registered: set[int]) -> bool:
+def _owned_by_hermes(proc, registered: frozenset[int] | set[int]) -> bool:
     """Registered itself, or a descendant of a live registered process (a background shell's
     child). An orphan whose spawning shell is gone was reparented away from that lineage, so
     it is not owned and is still reaped."""
@@ -311,6 +270,14 @@ def reap_processes_rooted_in(scratch_root: Path, doomed: list[Path], audit: logg
 
     root = os.path.realpath(str(scratch_root))
     targets = [os.path.realpath(str(p)) for p in doomed]
+    # The roster comes from the real configuration: a tree no Hermes home owns has no roster
+    # to check against, and the guard stays disarmed there instead of signalling processes it
+    # cannot show it owns.
+    home = owner.roster_home(Path(scratch_root))
+    if home is None:
+        audit.info("scratch prune: no Hermes home owns %r — the process guard is disarmed here",
+                   os.fspath(scratch_root))
+        return 0
     skip = _own_lineage()
     uid = os.getuid() if hasattr(os, "getuid") else None
     victims: list[tuple[psutil.Process, str]] = []
@@ -332,9 +299,15 @@ def reap_processes_rooted_in(scratch_root: Path, doomed: list[Path], audit: logg
             continue
         if deleted or not os.path.exists(cwd_path) or any(_under(cwd_path, t) for t in targets):
             (lineage if skip is None or proc.pid in skip else victims).append((proc, cwd_path))
-    # The owning home comes from the scratch path as configured, not its resolved target:
-    # a cache/scratch symlinked onto another disk still belongs to <home>.
-    registered = _registered_live_pids(Path(scratch_root).absolute().parent.parent) if victims else set()
+    # The roster, not "is it registered": a process whose owner is provably gone is an
+    # orphan, and an orphan is not spared for being in the registry.
+    try:
+        roster = owner.read_roster(home)
+    except Exception as exc:  # health: allow BLE001 -- an unreadable roster proves nothing
+        audit.info("scratch prune: roster unreadable (%s: %r) — nothing signalled this pass",
+                   type(exc).__name__, str(exc))
+        return 0
+    registered = roster.protected if victims else frozenset()
     owned = lineage + [(proc, cwd_path) for proc, cwd_path in victims if _owned_by_hermes(proc, registered)]
     for proc, cwd_path in owned:
         for entry in [e for e in doomed if _under(cwd_path, os.path.realpath(str(e)))]:
@@ -461,10 +434,14 @@ def _prune_idle_entries(
     doomed, kept, reported = _classify_entries(root, entries, cutoff, audit)
     cap = guard.max_entry_bytes() if max_entry_bytes is None else int(max_entry_bytes)
     scan = guard.scan_sizes(kept, cap)
-    removed = _remove_oversize_files(scan, audit)
+    # Who holds the hogs open. A file a live process still holds is not the cap's to take:
+    # unlinking it frees nothing and breaks the writer. The reap above ran first, so the
+    # writer of a runaway is already gone by the time this is asked.
+    holders = guard.live_file_holders([path for path, _size in scan.oversize_files])
+    removed = _remove_oversize_files(scan, audit, holders)
     # An entry whose hog was one big file is under the cap again and keeps its small siblings;
     # an entry still over the cap is the entry itself, and it goes whatever its mtime says.
-    forced = _still_oversize(scan, cap)
+    forced = _still_oversize(scan, cap, set(holders))
     doomed.extend(forced)
     # Runs even with nothing to delete: orphans whose cwd was removed by an earlier pass
     # (or by hand) are found by the deleted-cwd rule, not by membership in ``doomed``.
@@ -589,15 +566,27 @@ def _classify_entries(
     return doomed, kept, reported
 
 
-def _remove_oversize_files(scan: guard.SizeScan, audit: logging.Logger) -> int:
+def _remove_oversize_files(scan: guard.SizeScan, audit: logging.Logger, holders: dict[str, set[int]]) -> int:
     """Delete the files above the cap; returns how many were removed.
 
     The hogs go first and on their own: a file above the cap is the runaway shape (one
     producer, one file, no bound), and removing it frees the blocks even when its parent
     entry holds other work worth keeping.
+
+    A file a LIVE process still holds open is NOT removed. Unlinking it frees nothing — an
+    open file keeps its blocks until the last writer closes it — and it breaks the writer,
+    which goes on writing into a descriptor with no name. The cap decides on SIZE; the
+    owner decides whether the file may go, and the decision is audited so that a spared
+    hog is visible instead of silent.
     """
     removed = 0
     for path, size in scan.oversize_files:
+        held = holders.get(os.path.realpath(os.fspath(path))) or set()
+        if held:
+            audit.info("scratch guard: kept oversize file %r (%d bytes) — live process(es) %s "
+                       "still hold it open", os.fspath(path), size,
+                       ",".join(str(pid) for pid in sorted(held)))
+            continue
         try:
             path.unlink()
         except FileNotFoundError:
@@ -610,18 +599,23 @@ def _remove_oversize_files(scan: guard.SizeScan, audit: logging.Logger) -> int:
     return removed
 
 
-def _still_oversize(scan: guard.SizeScan, cap: int) -> list[Path]:
+def _still_oversize(scan: guard.SizeScan, cap: int, held: set[str] | None = None) -> list[Path]:
     """The entries still above the cap once their oversize files are gone.
 
     An entry whose hog was one big file is under the cap again and keeps its small siblings;
     an entry over the cap with no single big file is the entry itself, and it goes.
+
+    An entry whose hog a live process still holds open is NOT forced: the writer is alive,
+    and taking the whole entry away under it is the same break the cap must not cause.
     """
-    remaining = {path: total for path, total in scan.entry_totals}
-    for hog, size in scan.oversize_files:
-        for entry in list(remaining):
-            if _under(os.fspath(hog), os.fspath(entry)):
-                remaining[entry] = remaining[entry] - size
-                break
+    held = held or set()
+    remaining: dict[Path, int] = {}
+    for entry, total in scan.entry_totals:
+        hogs = [(hog, size) for hog, size in scan.oversize_files
+                if _under(os.fspath(hog), os.fspath(entry))]
+        if any(os.path.realpath(os.fspath(hog)) in held for hog, _size in hogs):
+            continue  # a live writer holds one of its hogs: the entry stays
+        remaining[entry] = total - sum(size for _hog, size in hogs)
     return [entry for entry, total in remaining.items() if total > cap]
 
 
@@ -657,4 +651,9 @@ def _record_guard_state(
         reaped_orphans=tuple(r.pid for r in reaped),
         measured_at=time.time(),
     )
+    if owner.layout_home(root) is None:
+        # This tree belongs to no home, so there is no home whose verdict this could be:
+        # writing it next to nothing would overwrite the verdict of the home that does own one.
+        audit.info("scratch guard: no Hermes home owns %r — no verdict written", os.fspath(root))
+        return
     guard.write_guard_state(state, guard.guard_state_file(root))

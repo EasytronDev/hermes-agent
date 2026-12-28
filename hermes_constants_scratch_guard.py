@@ -13,15 +13,20 @@ Three guards close the three gaps, and they run in this order, because each one 
 * **Orphans** — a worker session that dies leaves its background command running, reparented to
   init. The prune's own rule reaps a process that LIVES INSIDE the tree; the runaway that filled
   a terabyte wrote INTO the tree from a cwd outside it, so that rule never saw it. A process
-  whose owner is provably gone and that still holds the tree open is killed here. Killing the
-  writer first is what makes the size guard effective: a deleted file that is still open keeps
-  its blocks until the last writer closes it.
+  Hermes started whose owner is PROVABLY gone, and that still holds the tree open, is killed
+  here. Killing the writer first is what makes the size guard effective: a deleted file that is
+  still open keeps its blocks until the last writer closes it.
 * **Size** — a file (or an entry) above ``SCRATCH_MAX_ENTRY_BYTES`` is an ALARM and is removed
   even when it was written a second ago. The cap is the one thing the idle rule cannot express:
-  it is about how big something is, not when it was last touched.
+  it is about how big something is, not when it was last touched. A file a LIVE process still
+  holds open is not removed: unlinking it frees nothing and breaks the writer.
 * **Disk** — the volume the scratch lives on is measured every pass; above
   ``SCRATCH_DISK_ALERT_PERCENT`` the pass says so out loud. A full disk is otherwise discovered
   by a failed write, which is too late to act on.
+
+The reaper's proof is the REGISTRY, never the process tree: ``ppid == 1`` says nothing on a
+host whose PID 1 is the container's init, where every detached job satisfies it. What says the
+work is over is the owner the registry recorded — see ``hermes_constants_scratch_owner``.
 
 Every guard fails CLOSED: a measurement that cannot be taken is an ALARM, never "OK". The state a
 pass measured is written next to the prune log (``<home>/logs/scratch-guard.json``) so ``hermes
@@ -38,6 +43,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+
+import hermes_constants_scratch_owner as owner
 
 logger = logging.getLogger(__name__)
 
@@ -183,8 +190,16 @@ class GuardState:
 
 
 def guard_state_file(root: Path) -> Path:
-    """Where the verdict lands: ``<home>/logs/scratch-guard.json``, next to the prune log."""
-    return root.parent.parent / "logs" / GUARD_STATE_NAME
+    """Where the verdict lands: ``<home>/logs/scratch-guard.json``, next to the prune log.
+
+    The home is the one that OWNS this scratch tree — the tree's own layout
+    (:func:`hermes_constants_scratch_owner.layout_home`), not a guess from ``parent.parent``:
+    for a tree outside the layout that guess is a directory that owns nothing, and the
+    verdict would land next to nothing.
+    """
+    home = owner.layout_home(root)
+    base = Path(home) if home is not None else Path(root).parent.parent
+    return base / "logs" / GUARD_STATE_NAME
 
 
 def write_guard_state(state: GuardState, path: Path) -> bool:
@@ -209,7 +224,12 @@ def write_guard_state(state: GuardState, path: Path) -> bool:
 
 
 def read_guard_state(path: Path) -> GuardState | None:
-    """The last verdict, or ``None`` when there is none (or it cannot be read)."""
+    """The last verdict, or ``None`` when there is none (or it cannot be read).
+
+    A malformed state is not a crash: ``hermes doctor`` reads this file on every run, and a
+    hand-edited, truncated or half-written verdict must be reported, not raised. Every field
+    is therefore coerced on its own — one bad value costs that value, never the read.
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -219,13 +239,43 @@ def read_guard_state(path: Path) -> GuardState | None:
     return GuardState(
         size=str(data.get("size", UNKNOWN)),
         disk=str(data.get("disk", UNKNOWN)),
-        disk_used_percent=(float(data["disk_used_percent"]) if data.get("disk_used_percent") is not None else None),
-        oversize_files=tuple(str(p) for p in data.get("oversize_files") or ()),
-        oversize_entries=tuple(str(p) for p in data.get("oversize_entries") or ()),
-        unmeasurable=tuple(str(p) for p in data.get("unmeasurable") or ()),
-        reaped_orphans=tuple(int(p) for p in data.get("reaped_orphans") or ()),
-        measured_at=float(data.get("measured_at") or 0.0),
+        disk_used_percent=_as_float(data.get("disk_used_percent")),
+        oversize_files=_as_str_tuple(data.get("oversize_files")),
+        oversize_entries=_as_str_tuple(data.get("oversize_entries")),
+        unmeasurable=_as_str_tuple(data.get("unmeasurable")),
+        reaped_orphans=_as_int_tuple(data.get("reaped_orphans")),
+        measured_at=_as_float(data.get("measured_at")) or 0.0,
     )
+
+
+def _as_float(value: Any) -> float | None:
+    """The number *value* holds, or ``None`` when it holds no number."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_str_tuple(value: Any) -> tuple[str, ...]:
+    """The list of paths *value* holds, or nothing when it holds no list."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(str(item) for item in value)
+
+
+def _as_int_tuple(value: Any) -> tuple[int, ...]:
+    """The list of pids *value* holds, dropping the ones that are not pids."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    pids: list[int] = []
+    for item in value:
+        try:
+            pids.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return tuple(pids)
 
 
 @dataclass(frozen=True)
@@ -278,49 +328,63 @@ def _own_descendants_holding(proc, root_real: str) -> list[tuple[Any, str]]:
 
 
 def orphan_candidates(
-    root: Path, *, min_age_s: float = ORPHAN_MIN_AGE_SECONDS,
+    root: Path, *, min_age_s: float = ORPHAN_MIN_AGE_SECONDS, roster: owner.Roster | None = None,
 ) -> list[tuple[int, str, str]]:
-    """``(pid, name, evidence)`` for the processes that outlived their owner and still hold *root*.
+    """``(pid, name, evidence)`` for the processes Hermes OWNS whose owner is provably gone.
 
-    A process is a candidate only when ALL of these hold:
+    A candidate is a process for which ALL of these hold:
 
+    * Hermes itself started it — it is in the spawn ledger or the process checkpoint, with
+      the pid of the process that started it. That is POSITIVE evidence of possession: the
+      guard never kills a process it cannot show it owns;
+    * that owner is PROVABLY gone — the registry's own rule (a recorded spawner that is
+      dead). An owner that is alive, or whose record cannot be read, protects the process;
     * it is this user, not PID 1, and not in the pruner's own lineage;
-    * it is not a live registered Hermes process (the gateway and MCP reapers own those);
-    * its parent is gone — on POSIX an orphan is reparented to init, so ``ppid == 1`` is the
-      proof that the owner died. A host where Hermes IS init adopts every orphan, so there
-      ``ppid == 1`` proves nothing and nothing is reaped;
     * it is older than *min_age_s* (a command that lost its parent a moment ago is still working);
     * it holds the scratch tree open (see :func:`_scratch_descriptor`).
+
+    ``ppid == 1`` is deliberately NOT one of the criteria. On a host whose PID 1 is the
+    container's init, every detached job satisfies it — a background command whose launcher
+    exited while its owner is still working would be killed for having been reparented. The
+    owner recorded in the registry is what says the work is over.
+
+    A tree no Hermes home owns yields no candidates at all: there is nothing there that is
+    provably ours, so the guard stays disarmed there.
     """
     import psutil
 
-    if os.getpid() == 1:
-        # Hermes is init here: every orphan is reparented to us, so "ppid == 1" says nothing
-        # about a dead owner. Nothing is reaped on such a host.
-        return []
     try:
         uid = os.getuid()
     except AttributeError:  # pragma: no cover - Windows has no getuid
         return []
+    home = owner.roster_home(root)
+    if home is None:
+        return []
+    if roster is None:
+        try:
+            roster = owner.read_roster(home)
+        except Exception as exc:  # health: allow BLE001 -- an unreadable roster proves nothing
+            logger.info("scratch guard: roster unreadable (%s: %r), nothing reaped this pass",
+                        type(exc).__name__, str(exc))
+            return []
+    if not roster.orphaned:
+        return []
     root_real = os.path.realpath(str(root))
     own = os.getpid()
-    from hermes_constants_scratch import _own_lineage, _registered_live_pids
+    from hermes_constants_scratch import _own_lineage
 
     lineage = _own_lineage()
     if lineage is None:
         # The pruner's own ancestry is unknown: spare every process rather than guess.
         return []
-    registered = _registered_live_pids(root.absolute().parent.parent)
     candidates: list[tuple[int, str, str]] = []
-    for proc in psutil.process_iter(["pid", "ppid"]):
+    for pid in sorted(roster.orphaned):
         try:
-            pid = proc.pid
-            if pid == own or pid == 1 or pid in lineage or pid in registered:
+            proc = psutil.Process(pid)
+            if proc.pid == own or proc.pid == 1 or proc.pid in lineage:
                 continue
             if proc.uids().real != uid:
                 continue
-            if proc.ppid() != 1:
-                continue  # its owner is alive: not an orphan
             try:
                 age = time.time() - proc.create_time()
             except (psutil.Error, OSError):
@@ -340,6 +404,39 @@ def orphan_candidates(
     return candidates
 
 
+def live_file_holders(paths: Iterable[str | Path]) -> dict[str, set[int]]:
+    """The live pids holding each of *paths* open.
+
+    A file that is still open keeps its blocks: unlinking it frees nothing, and the writer
+    goes on writing into a descriptor with no name. The size cap therefore asks who holds
+    the file before it takes it away — the one question the cap itself cannot answer.
+
+    The map is keyed by the resolved path, so a holder that reached the file through a
+    symlink is found under the same key as the file the cap is looking at.
+    """
+    import psutil
+
+    wanted = {os.fspath(p) for p in paths}
+    if not wanted:
+        return {}
+    resolved = {os.path.realpath(p) for p in wanted}
+    holders: dict[str, set[int]] = {}
+    for proc in psutil.process_iter(["pid"]):
+        try:
+            opened = proc.open_files()
+        except Exception:  # health: allow BLE001 -- psutil raises its own hierarchy; an unreadable proc holds nothing we can prove
+            continue
+        for handle in opened:
+            path = handle.path.removesuffix(" (deleted)")
+            try:
+                real = os.path.realpath(path)
+            except (OSError, ValueError):
+                continue
+            if real in resolved:
+                holders.setdefault(real, set()).add(proc.pid)
+    return holders
+
+
 def reap_worker_orphans(
     root: Path, *, min_age_s: float = ORPHAN_MIN_AGE_SECONDS, audit: logging.Logger | None = None,
 ) -> list[ReapedOrphan]:
@@ -356,14 +453,25 @@ def reap_worker_orphans(
     import psutil
 
     log = audit if audit is not None else logger
+    home = owner.roster_home(root)
+    roster: owner.Roster | None = None
     try:
-        candidates = orphan_candidates(root, min_age_s=min_age_s)
+        roster = owner.read_roster(home) if home is not None else None
+        candidates = orphan_candidates(root, min_age_s=min_age_s, roster=roster)
     except Exception as exc:  # health: allow BLE001 -- psutil raises its own hierarchy; a failed scan reaps nothing
         log.info("scratch guard: orphan scan failed (%s: %r), nothing reaped this pass",
                  type(exc).__name__, str(exc))
         return []
     if not candidates:
         return []
+    from hermes_constants_scratch import _own_lineage
+
+    lineage = _own_lineage()
+    own = os.getpid()
+    # The processes the roster PROTECTS: Hermes' own, whose owner is alive or unprovable.
+    # They are spared as descendants too — the filter the top-level candidates go through
+    # is the filter every candidate goes through.
+    protected = set(roster.protected) if roster is not None else set()
     victims: list[tuple[psutil.Process, str, str]] = []
     seen: set[int] = set()
     for pid, name, evidence in candidates:
@@ -376,6 +484,15 @@ def reap_worker_orphans(
     for proc, _name, _evidence in list(victims):
         for child, evidence in _own_descendants_holding(proc, os.path.realpath(str(root))):
             if child.pid in seen:
+                continue
+            # The SAME safety filter the top-level candidates went through. It used to apply
+            # to the top-level candidates only, so a descendant that Hermes registered and
+            # still supervises was killed without ever passing it.
+            if child.pid == own or child.pid == 1:
+                continue
+            if lineage is not None and child.pid in lineage:
+                continue
+            if child.pid in protected:
                 continue
             seen.add(child.pid)
             try:
