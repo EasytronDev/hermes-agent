@@ -161,6 +161,13 @@ def test_count_running_other_boards_fails_open(
     kanban_home, monkeypatch,
 ):
     """A broken board enumeration must not brick dispatch (returns 0)."""
+    # Imported INSIDE the test: ``test_kanban_per_profile_cap.py`` purges
+    # every ``hermes_cli*`` module from ``sys.modules`` in its fixture, so a
+    # module-level binding is a STALE module object — a patch on it would
+    # miss the code under test.
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+
     monkeypatch.setattr(
         kb, "list_boards",
         lambda **k: (_ for _ in ()).throw(RuntimeError("boom")),

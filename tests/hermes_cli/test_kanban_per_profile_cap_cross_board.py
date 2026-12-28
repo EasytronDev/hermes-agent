@@ -19,6 +19,14 @@ worker. These tests pin the DECLARED reaction: fail open, and say so.
 
 Modelled on ``test_kanban_host_cap.py``, which is the existing cross-board
 precedent for the host-level cap.
+
+NOTE on the imports: the tests that PATCH a module attribute import the
+runtime INSIDE the test function. ``test_kanban_per_profile_cap.py`` purges
+every ``hermes_cli*`` module from ``sys.modules`` in its fixture, so a
+module-level binding is a STALE module object while the code under test
+resolves the CURRENT one — a patch applied to the stale object silently
+misses the code. Importing inside the function makes the patch and the code
+read the same module.
 """
 
 from __future__ import annotations
@@ -32,7 +40,6 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_dispatch_caps as caps
 
 
 @pytest.fixture
@@ -351,6 +358,10 @@ def test_broken_board_enumeration_fails_open(
     kanban_home, monkeypatch,
 ):
     """A broken board enumeration must not brick the caps (returns 0/{})."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli import kanban_db_dispatch_caps as caps
+
     monkeypatch.setattr(
         kb, "list_boards",
         lambda **k: (_ for _ in ()).throw(RuntimeError("boom")),
@@ -525,6 +536,8 @@ def test_cross_board_walk_stops_at_its_ceiling(kanban_home, monkeypatch):
     per sibling per tick — N^2 per sweep. The bound has to be visible: the
     boards left out are uncounted, so the cap is applied to a partial view.
     """
+    from hermes_cli import kanban_db_dispatch_caps as caps
+
     for i in range(4):
         slug = f"b{i}"
         kb.create_board(slug)
@@ -540,6 +553,8 @@ def test_cross_board_walk_stops_at_its_ceiling(kanban_home, monkeypatch):
 
 def test_cross_board_walk_stops_at_its_deadline(kanban_home, monkeypatch):
     """The walk is bounded in TIME too, and the bound is visible."""
+    from hermes_cli import kanban_db_dispatch_caps as caps
+
     kb.create_board("second")
     with kbc.connect(board="second"):
         pass
@@ -567,6 +582,8 @@ def test_patching_the_facade_count_reaches_the_walk(kanban_home, monkeypatch):
     would lie, and a test that patched the seam would prove nothing about
     the walk.
     """
+    from hermes_cli import kanban_db_dispatch as kbd
+
     kb.create_board("second")
     with kbc.connect(board="second") as conn:
         _start_worker(conn, "b-running", "alice")
