@@ -113,9 +113,27 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "cap_partial": (
+                {
+                    "unreadable_boards": list(res.cap_partial.unreadable_boards),
+                    "unscanned_boards": list(res.cap_partial.unscanned_boards),
+                }
+                if res.cap_partial is not None
+                else None
+            ),
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
+    if res.cap_partial is not None:
+        unread = list(res.cap_partial.unreadable_boards)
+        unscanned = list(res.cap_partial.unscanned_boards)
+        print(
+            "WARNING: the concurrency cap was applied to a PARTIAL view of the "
+            f"fleet — {len(unread)} board(s) could not be read "
+            f"({', '.join(unread) or '-'}), {len(unscanned)} not scanned "
+            f"({', '.join(unscanned) or '-'}); their workers are invisible to the "
+            "cap, so it is looser than it looks"
+        )
     if res.reaped_terminal_workers:
         print(f"Reaped workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
     for label, items in (

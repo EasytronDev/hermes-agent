@@ -28,11 +28,12 @@ from typing import Optional
 from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_db_dispatch_caps import (
+    CrossBoardRunning,
     _connection_db_path,
     configured_max_in_progress,
     count_running_other_boards,
     count_running_tasks,
-    count_running_tasks_other_boards,
+    format_cap_partial,
 )
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
@@ -136,6 +137,10 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    cap_partial: Optional[CrossBoardRunning] = None
+    """The cross-board walk's report when it could NOT count every sibling
+    board: the cap was applied to a PARTIAL view of the fleet, so it is looser
+    than it looks. ``None`` when the walk counted them all, or did not run."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -176,10 +181,17 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     every other board's), because the cap bounds the profile, not the board.
     Naming only the profile would hide the fan-out the cap is refusing; naming
     only a board-local count would understate it.
+
+    A cap that could not count every sibling board contributes
+    ``cap_partial_boards=<n>`` plus one ``cap_partial_board=<slug>`` per
+    board it could not read — the cap was applied to a PARTIAL view of the
+    fleet, so it is looser than it looks. That state has to be visible: a cap
+    that silently under-counts looks exactly like a cap that is not working.
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
     per_profile: dict[str, int] = {}
+    partial: list[CrossBoardRunning] = []
     for res in results:
         if res is None:
             continue
@@ -197,6 +209,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             prev = per_profile.get(assignee, 0)
             if running > prev:
                 per_profile[assignee] = running
+        if res.cap_partial is not None:
+            partial.append(res.cap_partial)
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
@@ -204,6 +218,7 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
         f"per_profile_capped={assignee}:{running}"
         for assignee, running in sorted(per_profile.items())
     )
+    parts.extend(format_cap_partial(partial))
     return ", ".join(parts)
 
 
@@ -2252,8 +2267,7 @@ def _tick_spawn_budget(
     *,
     max_spawn: Optional[int],
     max_in_progress: Optional[int],
-    board: Optional[str],
-    other_boards: Optional[tuple[int, dict[str, int]]] = None,
+    other_boards: CrossBoardRunning,
 ) -> tuple[bool, Optional[int]]:
     """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
 
@@ -2263,9 +2277,8 @@ def _tick_spawn_budget(
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
 
-    ``other_boards`` is the cross-board walk result ``(total, per_assignee)``,
-    passed in when the caller already paid for it so both caps read one walk
-    instead of two. ``None`` -> walk here.
+    ``other_boards`` is the cross-board walk result, passed in because the
+    caller already paid for it so both caps read one walk instead of two.
     """
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
@@ -2282,9 +2295,7 @@ def _tick_spawn_budget(
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
-        if other_boards is None:
-            other_boards = count_running_other_boards(board)
-        total_running = running_count + other_boards[0]
+        total_running = running_count + other_boards.total
         if total_running >= max_in_progress:
             return False, None
         remaining = max_in_progress - total_running
@@ -2403,14 +2414,18 @@ def _dispatch_once_locked(
     # connection to every other board on every tick. The walk excludes the DB
     # this connection actually has open, so the current board is never
     # counted twice (once locally, once as "another board").
-    other_boards: tuple[int, dict[str, int]] = (0, {})
+    other_boards: CrossBoardRunning = CrossBoardRunning(0, {})
     if max_in_progress is not None or max_in_progress_per_profile is not None:
         other_boards = count_running_other_boards(
             board, current_path=_connection_db_path(conn),
         )
+        # A walk that could not count every sibling board applied the cap to
+        # a PARTIAL view of the fleet — say so on the result.
+        if other_boards.is_partial:
+            result.cap_partial = other_boards
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress,
-        board=board, other_boards=other_boards,
+        other_boards=other_boards,
     )
     if not may_spawn:
         return result
@@ -2446,7 +2461,7 @@ def _dispatch_once_locked(
         # already refuses). Counted the same way as the global cap: the
         # current board's rows come from the local connection, the other
         # boards' from the cross-board walk.
-        for assignee, n in other_boards[1].items():
+        for assignee, n in other_boards.per_assignee.items():
             per_profile_running[assignee] = per_profile_running.get(assignee, 0) + n
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready

@@ -157,7 +157,7 @@ def test_max_in_progress_partial_budget_across_boards(
     assert len(res.spawned) == 1
 
 
-def test_count_running_tasks_other_boards_fails_open(
+def test_count_running_other_boards_fails_open(
     kanban_home, monkeypatch,
 ):
     """A broken board enumeration must not brick dispatch (returns 0)."""
@@ -165,7 +165,12 @@ def test_count_running_tasks_other_boards_fails_open(
         kb, "list_boards",
         lambda **k: (_ for _ in ()).throw(RuntimeError("boom")),
     )
-    assert kbd.count_running_tasks_other_boards() == 0
+    report = kbd.count_running_other_boards()
+    assert report.total == 0
+    assert report.per_assignee == {}
+    # The walk saw no sibling at all — the cap was applied to this board
+    # only, and that short count is named, not swallowed.
+    assert report.unreadable_boards
 
 
 def test_max_spawn_stays_per_board(kanban_home, all_assignees_spawnable):
