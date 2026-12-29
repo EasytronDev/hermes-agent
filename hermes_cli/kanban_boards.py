@@ -80,6 +80,7 @@ def _cmd_boards_create(args: argparse.Namespace) -> int:
         meta = kb.create_board(
             normed, name=args.name, description=args.description, icon=args.icon, color=args.color,
             default_workdir=args.default_workdir,
+            force=bool(getattr(args, "force", False)),
         )
     except ValueError as exc:
         # A near-miss slug is refused here (the board dir would be globbed by the
@@ -193,8 +194,14 @@ def _cmd_boards_import(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_transfer
 
     try:
-        res = kanban_transfer.import_board(args.archive, args.as_slug, activate=args.switch)
+        res = kanban_transfer.import_board(
+            args.archive, args.as_slug, activate=args.switch,
+            force=bool(getattr(args, "force", False)),
+        )
     except (OSError, ValueError) as exc:
+        # A near-miss slug is refused here too (the import path creates the
+        # board dir and moves a live kanban.db into it, so a typo'd dir would
+        # be globbed by the sweeps); report it like any other bad argument.
         return _err(f"kanban boards import: {exc}")
     if _json_out(args, res):
         return 0

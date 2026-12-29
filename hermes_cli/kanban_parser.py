@@ -107,6 +107,8 @@ _BOARD_SPECS = [
         _arg("--color", help="Optional hex color (e.g. '#8b5cf6') for the dashboard"),
         _arg("--switch", action="store_true", help="Switch to the new board after creating it"),
         _arg("--default-workdir", help="Default workspace path for tasks created on this board"),
+        _arg("--force", action="store_true",
+             help="Create the board even if the slug is a near-miss of an existing one"),
     ], aliases=["new"], help="Create a new board"),
     _cmd("rm", [
         _SLUG,
@@ -138,6 +140,8 @@ _BOARD_SPECS = [
         _arg("archive", help="Path to the .tar.gz archive"),
         _arg("--as", dest="as_slug", help="Slug for the imported board (default: from the archive)"),
         _arg("--switch", action="store_true", help="Switch to the imported board afterwards"),
+        _arg("--force", action="store_true",
+             help="Import even if the slug is a near-miss of an existing board"),
         _json_flag(),
     ], help="Import a board archive as a new board", description=(
         "Import a .tar.gz produced by `hermes kanban boards export`. The board always lands as a "

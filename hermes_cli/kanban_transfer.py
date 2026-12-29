@@ -33,6 +33,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_slug as kbs
 from hermes_cli.archive_safe import (
     archive_root_dirs,
     copy_regular_files,
@@ -289,9 +290,14 @@ def import_board(
     slug: Optional[str] = None,
     *,
     activate: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Import an archive as a NEW board (``slug`` overrides the archive's;
-    either way it auto-suffixes if taken). Returns a summary dict."""
+    either way it auto-suffixes if taken). Returns a summary dict.
+
+    ``force`` skips the near-miss refusal: the operator's escape hatch for a
+    name that reads like a typo but is genuinely intended.
+    """
     archive = Path(archive_path).expanduser()
     if not archive.exists():
         raise FileNotFoundError(f"archive not found: {archive}")
@@ -318,6 +324,21 @@ def import_board(
                 "explicitly with --as <slug>"
             )
         target = _available_slug(requested)
+
+        # This path creates the board directory and moves a live kanban.db into
+        # it WITHOUT going through create_board(), so the near-miss guard has to
+        # be called HERE too — a guard that covers one path does not close the
+        # others.  The slug checked is the one that becomes the directory:
+        # ``target`` (which equals ``requested`` unless the name was taken and
+        # the runtime's own ``-N`` counter took over — the same convention
+        # create_board treats as legitimate).
+        #
+        # It runs BEFORE the mkdir and before the staged DB is moved, so a
+        # refusal leaves no board directory and no live kanban.db behind — the
+        # typo must not become a board the sweeps' ``*/kanban.db`` glob picks
+        # up.
+        kb._assert_not_delegated_child_mutation()
+        kbs.assert_board_slug_not_near_miss(target, force=force)
 
         staged_meta = _read_board_metadata(extracted / "board.json")
 

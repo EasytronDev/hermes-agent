@@ -83,6 +83,20 @@ class TestNearMissRule:
             ("orchestrato-workflow", "orchestrator-workflow"),
             ("orchestrato-workflw", "orchestrator-workflow"),
             ("trading-live-validdation", "trading-live-validation"),
+            # TRUNCATION of the last character — the class a raw prefix test
+            # swallowed (``existing.startswith(new_slug)``).
+            ("orchestrator-workflo", "orchestrator-workflow"),
+            ("method-improvemen", "method-improvement"),
+            ("trading-live-validatio", "trading-live-validation"),
+            ("account-xra", "account-xray"),
+            ("backend-serve", "backend-server"),
+            # DUPLICATION of the last character — the class the mirror of the
+            # prefix test swallowed (``new_slug.startswith(existing)``).
+            ("orchestrator-workfloww", "orchestrator-workflow"),
+            ("method-improvementt", "method-improvement"),
+            ("trading-live-validationn", "trading-live-validation"),
+            ("account-xrayy", "account-xray"),
+            ("backend-serverr", "backend-server"),
         ],
     )
     def test_flags_real_typos(self, typo, canonical):
@@ -159,6 +173,27 @@ class TestNearMissRule:
     def test_empty_slug_returns_none(self):
         assert kbs.near_miss_board("", ["orchestrator-workflow"]) is None
 
+    def test_every_candidate_above_the_cutoff_is_examined(self):
+        """A legitimate neighbour must not hide a real typo behind it.
+
+        ``worker-pool-v2`` is a legitimate relative of ``worker-pool`` and
+        scores HIGHER than the typo does, so a scan that only looked at the
+        closest match would stop there and miss ``worker-pooll`` entirely.
+        The scan has to walk the whole candidate list.
+        """
+        assert kbs.near_miss_board("worker-pooll", ["worker-pool-v2", "worker-pool"]) == "worker-pool"
+
+    def test_a_duplicated_digit_is_a_typo_not_a_version_bump(self):
+        """``worker-pool-1`` -> ``worker-pool-11`` is a mistyped key.
+
+        Decided explicitly: the second number is the first one REPEATED, so
+        it is a typo.  Two DIFFERENT numbers (``-1`` vs ``-2``) are a version
+        bump and stay legitimate.
+        """
+        assert kbs.near_miss_board("worker-pool-11", ["worker-pool-1"]) == "worker-pool-1"
+        assert kbs.near_miss_board("worker-pool-1", ["worker-pool-11"]) == "worker-pool-11"
+        assert kbs.near_miss_board("worker-pool-2", ["worker-pool-1"]) is None
+
 
 # ---------------------------------------------------------------------------
 # create_board
@@ -206,6 +241,13 @@ class TestCreateBoardGuard:
         kbb.create_board("setup")
         kbb.create_board("setups")
         assert kb.board_exists("setups")
+
+    def test_force_creates_the_near_miss_anyway(self, fresh_home):
+        """The escape hatch: a name that reads like a typo but is intended."""
+        kbb.create_board("orchestrator-workflow")
+        meta = kbb.create_board("orthestrator-workflow", force=True)
+        assert meta["slug"] == "orthestrator-workflow"
+        assert kb.board_exists("orthestrator-workflow")
 
 
 # ---------------------------------------------------------------------------
