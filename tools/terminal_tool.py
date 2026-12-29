@@ -952,6 +952,7 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 from tools.terminal_tool_guards import (
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
+    write_safe_root_block,
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import finalize_foreground_result
@@ -1434,8 +1435,12 @@ def _pre_exec_block(
                            workdir[:200], _safe_command_preview(command))
             raise _Rejected(_error_json(workdir_error, status="blocked"))
     if env_type == "local":
+        # The write-safe-root guard closes the terminal's half of HERMES_WRITE_SAFE_ROOT: the
+        # file tools already refuse a write outside the profile's roots, but the terminal never
+        # consulted them, so `echo x > <repo>/f` slipped through.
         blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
-                   or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
+                   or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
+                   or write_safe_root_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
         if blocked:
             raise _Rejected(blocked)
 
