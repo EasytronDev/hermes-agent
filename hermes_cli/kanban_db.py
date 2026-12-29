@@ -3797,7 +3797,20 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     dispatcher can spawn a duplicate worker off the released claim. The
     termination outcome lands as its own ``archive_worker_termination`` event so
     the ``archived`` event stays atomic with the status flip.
+
+    The completion contract is read before the close, the way the completion
+    path reads it: a card whose contract was never satisfied must not be
+    archived silently (the fleet had 267 of 285 ``archived`` events with no
+    trace at all). A contract the card itself cannot satisfy — publication
+    missing, checks red — refuses the archive and names the failing criterion
+    in ``last_failure_error``; a contract the ENVIRONMENT refused (the
+    assignee's gh login, the API) still archives, with the reason and the
+    classification on the ``archived`` event.
     """
+    from hermes_cli.kanban_pr_acceptance import close_payload, close_verdict
+    from hermes_cli.kanban_pr_acceptance_store import prepare_close_acceptance, record_close_acceptance
+    # The gate's network read stays outside the write txn (gh runs here).
+    receipt, acceptance = prepare_close_acceptance(conn, task_id)
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
@@ -3805,6 +3818,16 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
         ).fetchone()
         if not row:
             return False
+        if receipt is not None:
+            receipt = record_close_acceptance(conn, task_id, receipt, acceptance)
+            if receipt is None:
+                # The card changed under the close: a stale verdict describes a
+                # card that no longer exists. Abort the archive.
+                return False
+            if close_verdict(receipt) == "refuse":
+                # The card's own contract is unsatisfied: refuse the archive and
+                # leave the failing criterion in ``last_failure_error``.
+                return False
         was_running = row["status"] == "running"
         prev_pid, prev_lock, prev_started = row["worker_pid"], row["claim_lock"], row["worker_started_at"]
         cur = conn.execute(
@@ -3819,7 +3842,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
             conn, task_id, outcome="reclaimed", status="reclaimed",
             summary="task archived with run still active",
         )
-        _append_event(conn, task_id, "archived", None, run_id=run_id)
+        _append_event(conn, task_id, "archived", close_payload(receipt), run_id=run_id)
     if was_running:
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
         with write_txn(conn):
@@ -3895,67 +3918,16 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     """Everything a worker should read about its task: header, body,
     attachments, prior attempts, done-parent handoffs, the assignee's recent
     work, comments. Lists are tail-capped and fields char-capped
-    (``_CTX_MAX_*``) so the prompt stays bounded on pathological boards."""
-    task = get_task(conn, task_id)
-    if not task:
-        raise ValueError(f"unknown task {task_id}")
-    from hermes_cli.kanban_db_context import (
-        _ctx_attachments, _ctx_comments, _ctx_header, _ctx_parent_results, _ctx_prior_attempts,
-        _ctx_role_history,
-    )
-    # One clock reading so every relative age in this rendering agrees.
-    now = int(time.time())
-    lines: list[str] = []
-    _ctx_header(lines, task)
-    _ctx_attachments(lines, list_attachments(conn, task_id))
-    _ctx_prior_attempts(lines, conn, task_id, now)
-    _ctx_parent_results(lines, conn, task_id, now)
-    _ctx_role_history(lines, conn, task, now)
-    _ctx_comments(lines, list_comments(conn, task_id), now)
-    return "\n".join(lines).rstrip() + "\n"
+    (``_CTX_MAX_*``) so the prompt stays bounded on pathological boards.
+
+    The rendering lives in ``hermes_cli.kanban_db_context`` (its renderer and
+    its caps); this stays the facade's public entry point.
+    """
+    from hermes_cli.kanban_db_context import build_worker_context as _build
+    return _build(conn, task_id)
 
 
 # --- Stats + SLA helpers ---
-
-def board_stats(conn: sqlite3.Connection) -> dict:
-    """Per-status + per-assignee counts and the oldest ``ready`` age (staleness signal)."""
-    by_status: dict[str, int] = {}
-    for row in conn.execute(
-        "SELECT status, COUNT(*) AS n FROM tasks "
-        "WHERE status != 'archived' GROUP BY status"
-    ):
-        by_status[row["status"]] = int(row["n"])
-
-    by_assignee = _counts_by_assignee(conn)
-
-    oldest_row = conn.execute(
-        "SELECT MIN(created_at) AS ts FROM tasks WHERE status = 'ready'"
-    ).fetchone()
-    now = int(time.time())
-    oldest_ready_age = (
-        (now - int(oldest_row["ts"]))
-        if oldest_row and oldest_row["ts"] is not None else None
-    )
-
-    return {
-        "by_status": by_status,
-        "by_assignee": by_assignee,
-        "oldest_ready_age_seconds": oldest_ready_age,
-        "now": now,
-    }
-
-
-def _counts_by_assignee(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
-    """``{assignee: {status: n}}`` over non-archived tasks."""
-    counts: dict[str, dict[str, int]] = {}
-    for row in conn.execute(
-        "SELECT assignee, status, COUNT(*) AS n FROM tasks "
-        "WHERE status != 'archived' AND assignee IS NOT NULL "
-        "GROUP BY assignee, status"
-    ):
-        counts.setdefault(row["assignee"], {})[row["status"]] = int(row["n"])
-    return counts
-
 
 def _to_epoch(val) -> Optional[int]:
     """Epoch seconds from int/float/numeric string/ISO-8601; None for empty/invalid."""
@@ -3977,17 +3949,6 @@ def _to_epoch(val) -> Optional[int]:
         return int(dt.timestamp())
     except (ValueError, OSError):
         return None
-
-
-def task_age(task: Task) -> dict:
-    """Return age metrics for a single task. All values are seconds or None."""
-    now = int(time.time())
-    _c, _s, _co = task.created_at, task.started_at, task.completed_at  # from_row coerced
-    return {
-        "created_age_seconds": now - _c if _c is not None else None,
-        "started_age_seconds": now - _s if _s is not None else None,
-        "time_to_complete_seconds": _co - (_s or _c) if _co is not None else None,
-    }
 
 
 # --- Retention + garbage collection ---
@@ -4207,6 +4168,11 @@ from hermes_cli.kanban_db_connect import (
     _INITIALIZED_PATHS,
     init_db,
     write_txn,
+)
+from hermes_cli.kanban_db_stats import (
+    _counts_by_assignee,
+    board_stats,
+    task_age,
 )
 from hermes_cli.kanban_db_workspace import (
     _cleanup_workspace,

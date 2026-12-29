@@ -80,7 +80,22 @@ def _activate_root_inline(
     ``kb.complete_task`` (own transaction + post-commit side effects that
     would run while the outer txn can still roll back). The caller runs
     ``recompute_ready`` after the outer commit.
+
+    The root closes through its own UPDATE, so it reads the completion contract
+    here instead: a swarm root whose contract was never satisfied stays
+    ``blocked`` and ``create_swarm`` propagates the refusal, instead of
+    publishing a swarm whose own root was never verified.
     """
+    from hermes_cli.kanban_pr_acceptance import close_verdict
+    from hermes_cli.kanban_pr_acceptance_store import prepare_close_acceptance, record_close_acceptance
+    receipt, acceptance = prepare_close_acceptance(conn, root_id)
+    if receipt is not None:
+        receipt = record_close_acceptance(conn, root_id, receipt, acceptance)
+        if receipt is None or close_verdict(receipt) == "refuse":
+            # The card changed under the close, or its own contract is
+            # unsatisfied: the root stays ``blocked`` and create_swarm
+            # propagates the refusal.
+            return False
     cur = conn.execute(
         """
         UPDATE tasks
@@ -143,7 +158,16 @@ def create_swarm(
                     "worker_count": len(created.worker_ids),
                 },
             ):
-                raise RuntimeError("could not activate the completed swarm topology")
+                # The root refused its own completion contract: say why, before
+                # the outer txn rolls the swarm back.
+                refusal = conn.execute(
+                    "SELECT last_failure_error FROM tasks WHERE id = ?", (created.root_id,),
+                ).fetchone()
+                detail = refusal["last_failure_error"] if refusal else None
+                raise RuntimeError(
+                    "could not activate the completed swarm topology"
+                    + (f": {detail}" if detail else "")
+                )
             activated = True
     if activated:
         # After commit: recompute_ready opens its own txn and must never run
