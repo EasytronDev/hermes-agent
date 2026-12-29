@@ -186,7 +186,8 @@ def _submit():
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError) as exc:
-        print(f'Kanban owner refused: {exc}', file=sys.stderr)
+        detail = exc.data.get('detail') if isinstance(getattr(exc, 'data', None), dict) else None
+        print(f'Kanban owner refused: {exc}' + (f': {detail}' if detail else ''), file=sys.stderr)
         return 1
 
 
