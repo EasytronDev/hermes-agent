@@ -86,6 +86,33 @@ KANBAN_LIST_SCHEMA = _schema(
     [],
 )
 
+KANBAN_DIGEST_SCHEMA = _schema(
+    "kanban_digest",
+    (
+        "One grouped digest of the cards that wait on the owner (blocked with "
+        "kind needs_input). Use this instead of listing each blocked card "
+        "separately when reporting to the owner: the cards are grouped by the "
+        "question they ask, so several cards asking the same thing produce ONE "
+        "entry with one line per card instead of N separate asks. Each entry "
+        "carries how long the card has waited, whether it is past its deadline "
+        "(overdue), and whether the question was already answered. The cards "
+        "stay blocked — this only changes the surface the owner reads."
+    ),
+    {
+        "deadline_hours": _prop(
+            "integer",
+            "Deadline in hours for a question waiting on the owner (default 48). "
+            "Past it the card is reported as overdue.",
+        ),
+        "include_asked": _prop(
+            "boolean",
+            "Include groups whose question was already answered. Defaults to false.",
+        ),
+    },
+    [],
+)
+
+
 KANBAN_COMPLETE_SCHEMA = _schema(
     "kanban_complete",
     (

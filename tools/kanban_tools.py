@@ -22,7 +22,8 @@ from hermes_cli.config import cfg_get, load_config
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
-    KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
+    KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_DIGEST_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
+    KANBAN_LINK_SCHEMA,
     KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA,
     KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
@@ -722,6 +723,47 @@ def _handle_list(args: dict, **kw) -> str:
             "promoted": promoted})
 
 
+@_kanban_handler("kanban_digest")
+def _handle_digest(args: dict, **kw) -> str:
+    """One grouped digest of the cards waiting on the owner.
+
+    The surface an orchestrator reports from: cards blocked with
+    ``needs_input`` grouped by the question they ask, so several cards asking
+    the same thing produce one entry with one line per card.
+    """
+    from hermes_cli import kanban_db_owner_digest as kdig
+
+    hours = args.get("deadline_hours")
+    deadline_hours = kdig.DEFAULT_DEADLINE_HOURS if hours is None else int(hours)
+    include_asked = bool(args.get("include_asked"))
+    with _board(args.get("board")) as (_kb, conn):
+        digest = kdig.build_digest(conn, deadline_hours=deadline_hours)
+
+    groups = [g for g in digest.groups if include_asked or not g.asked]
+    return json.dumps({
+        "cards": sum(len(g.cards) for g in groups),
+        "groups": [
+            {
+                "key": g.key,
+                "title": g.title,
+                "asked": g.asked,
+                "cards": [
+                    {
+                        "task_id": c.task_id,
+                        "title": c.title,
+                        "priority": c.priority,
+                        "waited_seconds": c.waited_seconds,
+                        "deadline_at": c.deadline_at,
+                        "overdue": c.overdue,
+                    }
+                    for c in g.cards
+                ],
+            }
+            for g in groups
+        ],
+    })
+
+
 @_kanban_handler("kanban_complete")
 def _handle_complete(args: dict, **kw) -> str:
     """Mark the current task done with a structured handoff."""
@@ -1291,10 +1333,11 @@ def _handle_link(args: dict, **kw) -> str:
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
 # kanban_list / kanban_unblock route the board and are hidden from task workers.
-_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock"})
+_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock", "kanban_digest"})
 _TOOLS = (
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
+    ("kanban_digest", KANBAN_DIGEST_SCHEMA, _handle_digest, "📋"),
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),
     ("kanban_block", KANBAN_BLOCK_SCHEMA, _handle_block, "⏸"),
     ("kanban_schedule", KANBAN_SCHEDULE_SCHEMA, _handle_schedule, "⏰"),
