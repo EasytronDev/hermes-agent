@@ -328,17 +328,19 @@ def import_board(
         # This path creates the board directory and moves a live kanban.db into
         # it WITHOUT going through create_board(), so the near-miss guard has to
         # be called HERE too — a guard that covers one path does not close the
-        # others.  The slug checked is the one that becomes the directory:
-        # ``target`` (which equals ``requested`` unless the name was taken and
-        # the runtime's own ``-N`` counter took over — the same convention
-        # create_board treats as legitimate).
+        # others.  It runs BEFORE the mkdir and before the staged DB is moved,
+        # so a refusal leaves no board directory and no live kanban.db behind —
+        # the typo must not become a board the sweeps' ``*/kanban.db`` glob
+        # picks up.
         #
-        # It runs BEFORE the mkdir and before the staged DB is moved, so a
-        # refusal leaves no board directory and no live kanban.db behind — the
-        # typo must not become a board the sweeps' ``*/kanban.db`` glob picks
-        # up.
+        # BOTH names are checked, because the runtime renames a TAKEN slug to
+        # ``<slug>-N`` and that rename must not launder the operator's typo
+        # into a new board: ``--as frontend-v`` would otherwise land as
+        # ``frontend-v-2``, which the token rule reads as the runtime's own
+        # counter extension and lets through.  Checking ``requested`` as well
+        # names the operator's ACTUAL typo in the refusal message.
         kb._assert_not_delegated_child_mutation()
-        kbs.assert_board_slug_not_near_miss(target, force=force)
+        kbs.assert_board_slug_not_near_miss(target, force=force, also_check=(requested,))
 
         staged_meta = _read_board_metadata(extracted / "board.json")
 

@@ -140,6 +140,31 @@ class TestImportGuard:
         assert (kb.board_dir(CANONICAL) / "kanban.db").exists()
         assert (kb.board_dir(CANONICAL) / "board.json").exists()
 
+    def test_the_auto_suffix_cannot_launder_the_typo(self, fresh_home, tmp_path):
+        """``--as <typo>`` must be refused even when the typo name is TAKEN.
+
+        The runtime renames a taken slug to ``<slug>-N``, so a typo whose
+        name already exists would land as ``<typo>-N`` — a shape the token
+        rule reads as the runtime's own counter extension.  The operator's
+        ACTUAL typo is what gets refused.
+        """
+        kb.create_board(CANONICAL)
+        # A typo board that was born BEFORE the guard existed (or via
+        # --force): its name is taken, so the runtime would rename the
+        # import to <typo>-N.
+        kb.create_board(TYPO, force=True)
+        archive = _archive_of(CANONICAL, tmp_path)
+        boards_root = kb.boards_root()
+
+        with pytest.raises(ValueError) as excinfo:
+            kt.import_board(archive, TYPO)
+
+        assert TYPO in str(excinfo.value)
+        assert CANONICAL in str(excinfo.value)
+        # No <typo>-2 board was born.
+        assert not kb.board_dir(f"{TYPO}-2").exists()
+        assert f"{TYPO}-2" not in _live_boards(boards_root)
+
     def test_a_valid_slug_still_imports(self, fresh_home, tmp_path):
         """The guard must not break the ordinary import."""
         kb.create_board(CANONICAL)

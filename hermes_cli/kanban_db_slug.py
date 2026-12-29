@@ -256,7 +256,9 @@ def near_miss_board(slug: str, existing_slugs: Iterable[str]) -> Optional[str]:
     return None
 
 
-def assert_board_slug_not_near_miss(slug: str, *, force: bool = False) -> None:
+def assert_board_slug_not_near_miss(
+    slug: str, *, force: bool = False, also_check: Iterable[str] = ()
+) -> None:
     """Refuse ``slug`` when it is a near-miss of an existing board.
 
     THE shared gate: the board-creation path (``create_board``) and the
@@ -264,6 +266,12 @@ def assert_board_slug_not_near_miss(slug: str, *, force: bool = False) -> None:
     function, so a near-miss cannot be created by importing an archive
     instead of creating the board.  A guard that covers one path does not
     close the others.
+
+    ``slug`` is the name that will exist on disk.  ``also_check`` names
+    further slugs that must not be a near-miss either — the import path
+    passes the slug the OPERATOR asked for, because the runtime renames a
+    taken slug to ``<slug>-N`` and that rename must not launder the
+    operator's typo into a new board.
 
     Raises ``ValueError`` so every caller (CLI, dashboard, tools) reports it
     as a clean message instead of a traceback.  ``force=True`` is the
@@ -275,13 +283,14 @@ def assert_board_slug_not_near_miss(slug: str, *, force: bool = False) -> None:
     from hermes_cli import kanban_db as kb
 
     existing = [b["slug"] for b in kb.list_boards()]
-    match = near_miss_board(slug, existing)
-    if not match:
-        return
-    raise ValueError(
-        f"board slug {slug!r} is a near-miss of the existing board {match!r} "
-        f"— did you mean {match!r}? A board slug must be 1-64 chars, "
-        "lowercase alphanumerics / hyphens / underscores. Pass a different slug "
-        "if this is genuinely a new board, or use --force (CLI) / force=true "
-        "(API) to create it anyway."
-    )
+    for candidate in (slug, *also_check):
+        match = near_miss_board(candidate, existing)
+        if not match:
+            continue
+        raise ValueError(
+            f"board slug {candidate!r} is a near-miss of the existing board {match!r} "
+            f"— did you mean {match!r}? A board slug must be 1-64 chars, "
+            "lowercase alphanumerics / hyphens / underscores. Pass a different slug "
+            "if this is genuinely a new board, or use --force (CLI) / force=true "
+            "(API) to create it anyway."
+        )
