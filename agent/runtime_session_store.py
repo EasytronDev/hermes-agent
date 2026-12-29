@@ -47,6 +47,26 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+# The owner's ceiling for ONE ``worker.persist`` write: it keeps retrying a contended
+# write for ``SessionDB._TRANSCRIPT_WRITE_PATIENCE_S`` (60 s) before it gives up
+# (``hermes_state_runtime.apply_worker_receipt`` -> ``SessionDB._execute_write``).
+# A worker whose receipt budget is SHORTER abandons a write the owner WOULD have
+# completed: the turn dies with ``worker_receipt_timeout`` (exit 1) while the owner's
+# write lands anyway. The budget must therefore outlast that patience, plus the owner's
+# own work around the write: the request hop before it starts, the best-effort WAL
+# checkpoint and the bounded FTS merge it runs AFTER the commit and BEFORE it replies,
+# and the reply hop back. Measured on a 1 GB store: the checkpoint is 0.34 s and the
+# bounded FTS merge 3.2 s (the largest term), so the margin is 4x the measured tail.
+#
+# Every OTHER owner call (``worker.register``, ``worker.adopt``) rides the generic write
+# patience (20 s), so its backstop is unchanged.
+#
+# tests/agent/test_worker_receipt_budget.py pins this against the owner's live
+# constants, so the two cannot drift.
+_RECEIPT_BUDGET_S = 75.0
+_RECEIPT_BUDGET_DEFAULT_S = 20.0
+
+
 def _caller_summary(limit=8):
     """module:function:line of the frames above this store (its own frames skipped), never
     locals or argument values: best-effort callers swallow the guard's raise (#139029)."""
@@ -194,7 +214,8 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(
+                    _RECEIPT_BUDGET_S if method == 'worker.persist' else _RECEIPT_BUDGET_DEFAULT_S)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
