@@ -248,6 +248,14 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
             )
 
         _report_turn(result)
+        # The fleet quota wall: this card's provider just answered, or just
+        # refused with a closed plan balance. The plan is shared by every
+        # profile on the host, so the card that finds the wall records it for
+        # the whole fleet (and a provider that works again lifts it) —
+        # otherwise every card rediscovers the wall alone, every few minutes,
+        # each time costing a worker boot and its provider calls.
+        from hermes_cli.kanban_db_quota_wall import note_worker_outcome as _note_wall
+        _note_wall(str(getattr(cli.agent, "provider", "") or ""), result)
         if isinstance(result, dict) and not result.get("failed"):
             history = result.get("messages") or cli.conversation_history
 
