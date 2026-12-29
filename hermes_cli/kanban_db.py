@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from hermes_cli.kanban_contract import DEFAULT_CREATOR, reject_no_contract_claim
+from hermes_cli.kanban_contract import DEFAULT_CREATOR, SYSTEM_PROVENANCE, reject_no_contract_claim
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
@@ -2558,7 +2558,7 @@ def _verify_created_cards(
     phantom: list[str] = []
     for cid in ordered:
         created_by = found.get(cid)
-        trusted = created_by is not None and (
+        trusted = created_by is not None and created_by not in SYSTEM_PROVENANCE and (
             (completing_assignee and created_by == completing_assignee)
             or created_by == completing_task_id
             or cid in linked_children

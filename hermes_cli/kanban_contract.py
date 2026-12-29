@@ -37,6 +37,12 @@ DEFAULT_CREATOR = "kanban-api"
 # their emptiness is an artefact of the schema, not a statement about the card.
 LEGACY_CREATOR = "legacy"
 
+# The markers that name NOBODY. They stand for "the author was not recorded",
+# so the card-trust check must never read them as ownership: a card created
+# through the API is not owned by a worker whose profile happens to share the
+# marker's name (and it was not owned by anyone before the marker existed).
+SYSTEM_PROVENANCE = frozenset({DEFAULT_CREATOR, LEGACY_CREATOR})
+
 
 def _text(row: Any, name: str) -> str:
     """Read one text column from a ``sqlite3.Row`` OR a ``Task`` dataclass."""
