@@ -55,13 +55,13 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
         _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
-def _worker_argv(task: "Task", profile_arg: str, hermes_home: Optional[str]) -> list[str]:
+def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
     """The profile owner executes; this subprocess only waits for its receipt."""
     import sys
     return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
 
 
-def _open_worker_log(task: "Task", board: Optional[str]):
+def _open_worker_log(task: Task, board: Optional[str]):
     """Append-mode per-task log (a re-run on unblock appends, never overwrites),
     rotated first. Anchored at the board root (not the shared kanban root) so
     `hermes kanban log` reads its own file and boards sharing task ids don't
@@ -75,7 +75,7 @@ def _open_worker_log(task: "Task", board: Optional[str]):
     return open(log_path, "ab")
 
 
-def _restart_safe_worker_argv(task: "Task", command: list[str]) -> list[str]:
+def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     """Wrap a systemd-hosted dispatcher's worker in the shared restart-safe scope.
 
     Kanban workers are long-lived agentic runs that outlive the dispatcher

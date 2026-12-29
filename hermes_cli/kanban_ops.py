@@ -101,6 +101,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             ],
             "skipped_unassigned": res.skipped_unassigned,
             "skipped_nonspawnable": res.skipped_nonspawnable,
+            "skipped_no_contract": res.skipped_no_contract,
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
@@ -145,6 +146,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
+        )
+    if res.skipped_no_contract:
+        print(
+            f"Skipped (no execution contract — body AND author both empty): "
+            f"{', '.join(res.skipped_no_contract)}"
         )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")

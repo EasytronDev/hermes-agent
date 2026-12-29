@@ -14,9 +14,11 @@ staying stuck forever when its worker dies. The fix is:
 
     reclaim, but do not DISPATCH a card with no contract.
 
-This module holds the barrier. It lives next to the dispatcher rather than in
-it so the dispatcher's own size does not grow for a guard that has its own
-topic — and so the guard can be tested and reasoned about on its own.
+This module holds the barrier, and it is deliberately NOT a dispatcher
+internal: the same discriminator decides whether the CREATION path records
+provenance and whether the MANUAL claim path (``hermes kanban claim``) may
+turn a card into a worker. One discriminator, three call sites, one topic
+module — so the guard cannot drift between them.
 """
 
 from __future__ import annotations
@@ -24,12 +26,32 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+# The provenance the public creation API records when the caller names no
+# author. A card created through the API therefore ALWAYS carries provenance,
+# even when it carries no body — so "no body" never silently means "no
+# contract" for a card an operator or an agent asked for.
+DEFAULT_CREATOR = "kanban-api"
 
-def is_no_contract(row: sqlite3.Row) -> bool:
+# The provenance the legacy migration records on the rows that predate the
+# ``created_by`` column: they were written before any provenance was kept, so
+# their emptiness is an artefact of the schema, not a statement about the card.
+LEGACY_CREATOR = "legacy"
+
+
+def _text(row: Any, name: str) -> str:
+    """Read one text column from a ``sqlite3.Row`` OR a ``Task`` dataclass."""
+    try:
+        value = row[name]
+    except (TypeError, KeyError, IndexError):
+        value = getattr(row, name, None)
+    return (value or "").strip()
+
+
+def is_no_contract(row: Any) -> bool:
     """True when a card carries NO execution contract.
 
     A card's contract is its ``body`` (what the worker is asked to do) together
-    with ``created_by`` (who asked for it). When BOTH are empty there is
+    with its ``created_by`` (who asked for it). When BOTH are empty there is
     nothing for a worker to execute: it gets no spec and no provenance, so the
     only thing a spawned worker can do is burn its slot and return an empty
     result — the kernel then blocks the card *after* the worker has already
@@ -38,27 +60,57 @@ def is_no_contract(row: sqlite3.Row) -> bool:
     The discriminator is deliberately the CONJUNCTION of both empties, not
     either one alone:
 
-    * the 74 legacy no-body cards on the ``default`` board all carry a
-      ``created_by`` — they are legitimate cards whose body was never filled
-      in, and the dispatcher must keep spawning them;
-    * cards with a body but no ``created_by`` exist too (``body`` is the
-      contract; ``created_by`` only adds provenance).
+    * a card WITH a body is a contract even when nobody signed it (``body``
+      is the contract; ``created_by`` only adds provenance);
+    * a card with NO body but WITH provenance is a card somebody asked for
+      whose body was never filled in — the 74 legacy no-body cards on the
+      ``default`` board are all of this shape, and they must keep spawning.
 
-    So only a card that is empty on BOTH axes is refused. Measured on this
-    host: 5 such cards, all of them probe cards, and zero legitimate cards.
+    So only a card that is empty on BOTH axes is refused.
+
+    The provenance axis only holds because the CREATION path records one: a
+    card created through the public API without a body still carries
+    ``DEFAULT_CREATOR``, so it is a card with a contract (a short one), not a
+    probe. Without that, every card the API creates without a body would be
+    permanently undispatchable — the discriminator would be describing the
+    API's default, not the card.
     """
-    body = row["body"]
-    created_by = row["created_by"]
-    return not (body or "").strip() and not (created_by or "").strip()
+    return not _text(row, "body") and not _text(row, "created_by")
 
 
-def event_payload(row: sqlite3.Row) -> dict:
+def event_payload(row: Any) -> dict:
     """Payload for the ``skipped_no_contract`` event — names what was empty."""
     return {
         "reason": "no_execution_contract",
-        "body_empty": not (row["body"] or "").strip(),
-        "created_by_empty": not (row["created_by"] or "").strip(),
+        "body_empty": not _text(row, "body"),
+        "created_by_empty": not _text(row, "created_by"),
     }
+
+
+def reject_no_contract_claim(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Refuse a MANUAL claim of a card that carries no contract.
+
+    The dispatcher-side barrier (:func:`refuse_no_contract_card`) fires before
+    the claim, but the MANUAL claim path (``hermes kanban claim``) reaches
+    ``claim_task`` directly — without it, a card the dispatcher refuses was
+    still claimable by hand, and "never becomes a worker" was false.
+
+    The refusal is recorded as a ``claim_rejected`` event, in the caller's
+    transaction (the same event the undone-parent refusal writes), so the
+    board shows WHY the card did not become a worker.
+
+    Returns False for a card that does not exist: the caller's own "no such
+    task" handling answers that case, and this guard must not mask it.
+    """
+    row = conn.execute(
+        "SELECT body, created_by FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None or not is_no_contract(row):
+        return False
+    from hermes_cli import kanban_db as _kb
+
+    _kb._append_event(
+        conn, task_id, "claim_rejected", {"reason": "no_execution_contract"})
+    return True
 
 
 def record_skip_event_once(
@@ -91,7 +143,7 @@ def record_skip_event_once(
 
 def refuse_no_contract_card(
     conn: sqlite3.Connection,
-    row: sqlite3.Row,
+    row: Any,
     result: Any,
     *,
     dry_run: bool,

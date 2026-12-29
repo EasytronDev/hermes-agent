@@ -132,7 +132,7 @@ class DispatchResult:
     skipped_no_contract: list[str] = field(default_factory=list)
     """Ready/review task ids with NO execution contract (``body`` AND
     ``created_by`` both empty) — no worker was spawned for them. See
-    ``hermes_cli.kanban_db_dispatch_contract``."""
+    ``hermes_cli.kanban_contract``."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -181,6 +181,9 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
+        if res.skipped_no_contract:
+            counts["skipped_no_contract"] = counts.get("skipped_no_contract", 0) + len(
+                res.skipped_no_contract)
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
@@ -1847,7 +1850,7 @@ def dispatch_profile_allowlist_summary() -> str:
 
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
+        "SELECT assignee, body, created_by FROM tasks "
         "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
         (status,),
     ).fetchall()
@@ -1857,7 +1860,13 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     if profile_exists is None:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    # A card with NO execution contract is never dispatched, so it is not
+    # spawnable work: counting it here is what made a board whose only ready
+    # card is a probe report "spawnable" and raise a permanent "dispatcher
+    # stuck" warning pointing at the host instead of at the card.
+    return any(
+        profile_exists(row["assignee"]) for row in rows if not _kbcn.is_no_contract(row)
+    )
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -2127,12 +2136,12 @@ def _dispatch_lane_task(
     """
     task_id = row["id"]
     # Two refusals, ONE decision (the function is at the repo's complexity
-    # cap): a card with NO execution contract must never become a worker, and
-    # neither may a card whose assignee names no profile. ``_kbcn`` records the
-    # refusal in its own bucket and returns True.
+    # cap): a card whose assignee names no profile must never become a worker,
+    # and neither may a card with NO execution contract. The profile check
+    # comes FIRST: a card that is BOTH must still get the missing-profile
+    # diagnostic (#122422) instead of being swallowed by the contract bucket.
+    # ``_kbcn`` records the refusal in its own bucket and returns True.
     profile_exists = _profile_exists_fn()
-    if _kbcn.refuse_no_contract_card(conn, row, result, dry_run=dry_run):
-        return False
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
     # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
@@ -2146,6 +2155,8 @@ def _dispatch_lane_task(
         # and not one row per foreign home per tick on a shared board (#101015).
         _kbcn.record_skip_event_once(
             conn, task_id, "skipped_nonspawnable", {"assignee": assignee}, dry_run=dry_run)
+        return False
+    if _kbcn.refuse_no_contract_card(conn, row, result, dry_run=dry_run):
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2945,7 +2956,7 @@ def run_daemon(
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
-from hermes_cli import kanban_db_dispatch_contract as _kbcn
+from hermes_cli import kanban_contract as _kbcn
 from hermes_cli import kanban_db_dispatch_spawn as _kbsp
 from hermes_cli import kanban_db_workspace as _kbw
 

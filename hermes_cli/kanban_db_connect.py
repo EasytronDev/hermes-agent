@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 from dataclasses import field
 from agent.deadline import poll_until
+from hermes_cli.kanban_contract import LEGACY_CREATOR
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
 from typing import Any
@@ -922,7 +923,16 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     cols = _column_names(conn, "tasks")
     for name, ddl in _BASE_TASK_COLUMNS + _EARLY_TASK_COLUMNS:
         if name not in cols:
-            _add_column_if_missing(conn, "tasks", name, ddl)
+            added = _add_column_if_missing(conn, "tasks", name, ddl)
+            if added and name == "created_by":
+                # This board predates the provenance column: EVERY row that
+                # existed before it carries no recorded author, so the
+                # no-execution-contract guard would refuse the whole board.
+                # Those rows predate the guarantee — mark them legacy (once,
+                # here) so they keep dispatching.
+                conn.execute(
+                    "UPDATE tasks SET created_by = ? WHERE created_by IS NULL",
+                    (LEGACY_CREATOR,))
 
     # Re-snapshot: DBs partially migrated by older releases may already carry
     # later columns (e.g. ``consecutive_failures``), keeping the legacy-column
