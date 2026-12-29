@@ -12,6 +12,7 @@ from agent.message_metadata import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, MESSAGE_UID, PERSISTENCE_ONLY_MESSAGE_FIELDS, TOOL_CALL_UID, TOOL_CALL_UIDS,
 )
 from hermes_state_keys import admission_fingerprint
+from hermes_state_ownership import owner_refusal
 
 
 class SessionGoneEvent(NamedTuple):
@@ -64,9 +65,50 @@ def _json(value):
 
 
 def _epoch(conn, epoch):
-    row = conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()
+    """The write must present the store's CURRENT epoch.
+
+    A refusal here names WHO holds the epoch and what this write presented: the bare
+    ``stale_epoch`` code left a fenced owner (and the operator reading its log) with
+    nothing to act on -- the instance that took the epoch was exactly the question
+    that took 30 hours to answer.
+    """
+    row = _epoch_row(conn)
     if type(epoch) is not int or row is None or row[0] != epoch:
-        raise RuntimeStoreError('stale_epoch')
+        raise RuntimeStoreError('stale_epoch', field='runtime_epoch',
+                                detail=_stale_epoch_detail(row, epoch))
+
+
+def _epoch_row(conn):
+    """``(epoch, instance_id)`` of the store's runtime epoch, or None when it has none.
+
+    Read by column NAME, not position: the store's ``runtime_epoch`` table gained
+    ``instance_id`` after ``epoch``, and a store written before that column exists
+    must still answer the epoch itself.
+    """
+    cursor = conn.execute('SELECT * FROM runtime_epoch WHERE singleton=1')
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    columns = [description[0] for description in cursor.description or ()]
+    values = dict(zip(columns, tuple(row)))
+    return values.get('epoch'), values.get('instance_id')
+
+
+def _stale_epoch_detail(row, epoch):
+    """Who holds the store's runtime epoch, and what this write presented.
+
+    The store names the instance that last took the epoch, and the epoch a write
+    must present is the one that instance holds -- so the refusal answers both
+    questions the bare ``stale_epoch`` left open: who fenced this writer, and what
+    the writer should have presented.
+    """
+    if row is None:
+        return ('the store holds no runtime epoch; the writer must take the epoch first '
+                f'(this write presented epoch {epoch!r})')
+    current, holder = row
+    who = f'held by instance {holder!r}' if holder else 'held by an instance this store does not name'
+    return (f"the store's runtime epoch is {current}, {who}; "
+            f'a write must present epoch {current} (this one presented {epoch!r})')
 
 
 def _session(conn, session_id):
@@ -114,8 +156,25 @@ def _row(row):
 
 
 def begin_runtime_epoch(db, *, instance_id: str) -> int:
-    """Caller MUST hold the profile ownership lock, not merely an endpoint ticket."""
+    """Take the store's runtime epoch: the fencing token every write presents.
+
+    Only the profile's live owner may advance it.  The owner is the process the
+    profile's own lock record names -- its pid and process start time -- and never
+    the ``instance_id`` this caller passes: an ``instance_id`` is a string any peer
+    can quote, so a peer that knew the owner's would pass an identity check it has
+    not earned.  The record is the one the gateway's ownership reservation
+    publishes, so the gateway (which reserves its profile home before it takes the
+    epoch) and the dashboard's offline reservation both read as the owner, while a
+    foreign peer is refused: the bump is impossible, not merely unlikely.
+
+    The refusal is ``permission_denied`` naming the owner: it is final for the
+    caller -- retrying cannot help while another process owns the profile -- and it
+    says which process to look at instead of leaving the operator to guess.
+    """
     _text(instance_id)
+    refusal = owner_refusal(getattr(db, 'db_path', None))
+    if refusal is not None:
+        raise RuntimeStoreError('permission_denied', field='runtime_epoch', detail=refusal)
     def write(conn):
         conn.execute('''INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
             ON CONFLICT(singleton) DO UPDATE SET epoch=runtime_epoch.epoch+1, instance_id=excluded.instance_id''', (instance_id,))
