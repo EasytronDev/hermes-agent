@@ -812,6 +812,17 @@ def apply_subprocess_home_env(env: MutableMapping[str, str]) -> None:
 SCRATCH_TMP_ENV_VARS = ("TMPDIR", "TMP", "TEMP")
 SCRATCH_DIR_MARKER_ENV = "HERMES_SCRATCH_DIR"
 SCRATCH_MAX_IDLE_HOURS = 24
+# The size cap the idle rule cannot express. An idle entry is judged by WHEN it was last
+# written; a file that is still growing has a fresh mtime every pass, so it is "active" and
+# survives every prune — a producer with no cap of its own then grows the scratch without
+# bound (measured: 11,809 bytes to 998 GB in 2d22h at 4.15 MB/s, never pruned). 1 GiB leaves
+# an order of magnitude of headroom over the largest legitimate scratch file measured on a
+# busy host (55 MB) and still catches that runaway by orders of magnitude.
+SCRATCH_MAX_ENTRY_BYTES = 1024 ** 3
+# The volume usage percent above which the hourly pass raises the alarm. A full disk is
+# otherwise discovered by a failed write, which is too late to act on (measured: 94% used with
+# a 17h ETA, and nobody was told).
+SCRATCH_DISK_ALERT_PERCENT = 90.0
 _SCRATCH_PRUNE_STAMP = ".last_prune"
 _SCRATCH_PRUNE_INTERVAL_SECONDS = 3600
 _scratch_pruned_once = False
@@ -989,17 +1000,28 @@ def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Pa
     return scratch
 
 
-def prune_scratch_dir(scratch: Path | None = None, max_idle_hours: float = SCRATCH_MAX_IDLE_HOURS) -> int:
+def prune_scratch_dir(
+    scratch: Path | None = None, max_idle_hours: float = SCRATCH_MAX_IDLE_HOURS,
+    *, max_entry_bytes: int | None = None, disk_alert_percent: float | None = None,
+) -> int:
     """Delete top-level scratch entries with no write anywhere in their subtree for
     *max_idle_hours*, reaping processes and git worktree registrations rooted in them
     first (``hermes_constants_scratch``); return the count removed. Each removal, each
     kill and each entry rescued mid-prune is recorded in ``<home>/logs/scratch-prune.log``
-    (*scratch* is ``<home>/cache/scratch``)."""
+    (*scratch* is ``<home>/cache/scratch``).
+
+    The idle rule alone cannot see a runaway: a file that is still growing has a fresh
+    mtime and survives every pass. The pass therefore also runs the guards in
+    ``hermes_constants_scratch_guard``: an entry above *max_entry_bytes* is removed
+    whatever its mtime says, and the volume the scratch lives on is measured against
+    *disk_alert_percent*. The verdict lands in ``<home>/logs/scratch-guard.json``.
+    """
     from hermes_constants_scratch import prune_idle_entries
 
     root = scratch if scratch is not None else get_scratch_dir(prune=False)
     log_file = root.parent.parent / "logs" / "scratch-prune.log"
-    return prune_idle_entries(root, max_idle_hours, frozenset({_SCRATCH_PRUNE_STAMP}), log_file)
+    return prune_idle_entries(root, max_idle_hours, frozenset({_SCRATCH_PRUNE_STAMP}), log_file,
+                              max_entry_bytes=max_entry_bytes, disk_alert_percent=disk_alert_percent)
 
 
 def _prune_scratch_dir_once(scratch: Path) -> None:

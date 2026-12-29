@@ -111,6 +111,15 @@ Every former god file is a **facade** (public entry points + the names other pac
 
 - **No defensive clutter:** no wrappers or `try/except: pass` around code that cannot fail, no flags
   nobody sets, no dead code wired in without E2E proof. Comments keep the WHY, cut the WHAT.
+- **A reader that HOLDS a file open trails the writer's cursor:** a loop that reads the file it
+  is writing (`while read line; do echo "$line" >> FILE; done < FILE`) waits for the writer's
+  next line while the writer waits for the reader — the loop does not end. This is RATE-DEPENDENT,
+  not absolute: a reader that takes the PATH (`grep FILE`) opens a NEW descriptor at offset 0, so
+  it reads the file from the start and does reach EOF whenever the writer is slower than the
+  reader (measured: exit 0, 19 203 lines); with a writer that outruns the reader it still times
+  out. A reader that takes the file as an fd (`grep < FILE`) has its own offset and is safe.
+- **A producer with no size cap cannot clear its own trigger:** every unbounded writer needs a
+  bound and an alarm, or it grows past the guard that was supposed to stop it.
 - **Never infer process identity from argv substrings;** use
   `gateway.status.looks_like_gateway_command_line` / `hermes_cli.update_cmd._hermes_holder_subcommand`
   (HX003; details `hermes_cli/AGENTS.md`).

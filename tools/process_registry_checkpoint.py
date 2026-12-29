@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import time
 from typing import Any, Dict, List, Optional
 
@@ -15,6 +16,24 @@ class ProcessCheckpointMixin:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
         raise NotImplementedError
 
+    @staticmethod
+    def _own_birth() -> Optional[float]:
+        """This process's birth, in epoch seconds — the owner's identity stamp.
+
+        A pid alone is not an identity: the number is reused. The birth pairs with it so a
+        recorded owner can be matched to the process it was, and never to a stranger that
+        inherited the number. ``None`` when it cannot be read — an entry without a stamp is
+        an entry whose owner cannot be proven gone, and it is protected.
+        """
+        try:
+            import psutil
+        except ImportError:
+            return None
+        try:
+            return psutil.Process().create_time()
+        except (psutil.Error, OSError):
+            return None
+
     # ----- Checkpoint (crash recovery) -----
 
     def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None):
@@ -24,6 +43,8 @@ class ProcessCheckpointMixin:
         try:
             with self._lock:
                 entries = []
+                spawner_pid = os.getpid()
+                spawner_create = self._own_birth()
                 for s in self._running.values():
                     if s.exited:
                         continue
@@ -38,6 +59,15 @@ class ProcessCheckpointMixin:
                     # See #77484.
                     entry["command"] = redact_sensitive_text(s.command, code_file=True)
                     entry["owner_task_id"] = s.owner_task_id or s.task_id
+                    # The OWNER of this command: the process that started it. Without it the
+                    # entry says only "a pid is running", and a background command of a dead
+                    # worker session is indistinguishable from live work — the scratch guard
+                    # spared exactly that orphan for want of a recorded owner. The stamp is
+                    # this process (the one that supervises the session), and it is written
+                    # only for entries this registry runs: a handoff read back from disk
+                    # keeps the owner it was recorded with.
+                    entry["spawner_pid"] = spawner_pid
+                    entry["spawner_create"] = spawner_create
                     entries.append(entry)
                 if extra_entries:
                     tracked_ids = {item.get("session_id") for item in entries}
