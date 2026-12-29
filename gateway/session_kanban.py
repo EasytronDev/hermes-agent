@@ -61,6 +61,10 @@ def build_kanban_policy(connection, params, config):
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
+        # The card's own ceilings (tasks.max_iterations / tasks.max_cost_usd) ride the
+        # card's context: the worker reads them from ``policy.kanban_json``, the same
+        # carrier ``goal_max_turns`` already uses (card t_32b4f1db).
+        max_iterations=task.max_iterations, max_cost_usd=task.max_cost_usd,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     context['db'] = str(path)

@@ -75,7 +75,7 @@ _NON_RECOVERABLE_REASONS = frozenset({
 #: durable terminal settlement (the run may be closed and its claim released):
 #: ``agent/turn_finalizer.py`` writes ``max_iterations_reached(N/M)`` right after
 #: recording ``outcome="timed_out"`` for an out-of-budget kanban worker (#87096).
-_TERMINAL_TURN_EXIT_PREFIXES = ("max_iterations_reached",)
+_TERMINAL_TURN_EXIT_PREFIXES = ("max_iterations_reached", "cost_budget_exhausted")
 
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 

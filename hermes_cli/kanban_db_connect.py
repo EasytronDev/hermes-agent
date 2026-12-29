@@ -886,6 +886,17 @@ _LATER_TASK_COLUMNS = (
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # Per-card ceiling on the worker's ITERATION budget. NULL = the card adds no
+    # ceiling of its own and the worker inherits the profile's cap; 0 = the card
+    # declares no ceiling either. The EFFECTIVE cap is min(card, profile): a card
+    # can tighten the profile's ceiling but never raise it, so the profile stays a
+    # protective ceiling. Distinct from ``goal_max_turns`` (the goal-loop judge's
+    # turn budget) — this one bounds the worker's own tool iterations.
+    ("max_iterations", "max_iterations INTEGER"),
+    # Per-card ceiling on the worker's estimated spend, in USD. NULL/0 = no cost
+    # ceiling. Enforced BEFORE the next provider call, so it stops the spend
+    # instead of merely reporting it. Distinct from ``max_iterations`` (turns).
+    ("max_cost_usd", "max_cost_usd REAL"),
 )
 
 _NOTIFY_SUB_COLUMNS = (

@@ -1315,6 +1315,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         if room is not None:
             max_iterations = room.max_iterations
             ctx.enabled_toolsets = list(room.enabled_toolsets)
+        # A card's own ceiling (tasks.max_iterations) TIGHTENS the bound in force, it
+        # never raises it: the effective bound is min(card, profile), so a card asking
+        # 500 under a 300-turn profile still stops at 300 (card t_32b4f1db).
+        from hermes_cli.kanban_card_caps import card_caps_from_policy, effective_max_iterations
+        card_caps = card_caps_from_policy(policy)
+        max_iterations = effective_max_iterations(max_iterations, card_caps.max_iterations)
         try:
             model, runtime_kwargs = runner._resolve_session_agent_runtime(
                 source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config,
@@ -1372,6 +1378,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
+        # Bind the card's own ceilings to the agent that will run this turn: the
+        # iteration bound is already min(card, profile) above, and the SPEND ceiling
+        # rides along so the per-iteration check can stop before the next provider
+        # call (card t_32b4f1db).
+        from hermes_cli.kanban_card_caps import apply_card_caps
+        apply_card_caps(agent, card_caps)
         if pending_fallback_notice:
             # Reuse the in-agent one-shot notice so the pre-agent provider switch is user-visible too.
             agent._pending_fallback_notice = pending_fallback_notice
