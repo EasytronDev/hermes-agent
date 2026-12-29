@@ -39,11 +39,13 @@ def test_running_worker_keeps_no_full_session_row_in_a_read_receipt(tmp_path):
 
 
 def test_an_exact_retry_of_a_compacted_read_returns_the_real_payload(tmp_path):
-    """The retry contract is unchanged: the same (execution, sequence, digest) still
-    returns the same payload, re-derived from the live session row."""
+    """The retry RE-DERIVES the projection from the live state; it is not a byte-identical
+    copy of the first attempt. With nothing moved the two agree; when the state moved
+    between the calls the retry returns the projection as it is NOW -- a client that built a
+    compare-and-set on the first attempt's revision has to re-read it."""
     db = SessionDB(tmp_path / 'state.db')
     try:
-        db.create_session('s', 'cli', system_prompt='P' * 5000)
+        db.create_session('s', 'cli', system_prompt='ORIGINAL PROMPT')
         scope = _worker_scope(db, 's')
 
         first = mutate_worker_execution(db, **scope, sequence=1, operation='compression.context',
@@ -51,7 +53,14 @@ def test_an_exact_retry_of_a_compacted_read_returns_the_real_payload(tmp_path):
         retry = mutate_worker_execution(db, **scope, sequence=1, operation='compression.context',
                                         payload={'target': 's'})
         assert retry == first
-        assert retry['session']['system_prompt'] == 'P' * 5000
+        assert retry['session']['system_prompt'] == 'ORIGINAL PROMPT'
+
+        # The live state moves between the two calls.
+        mutate_worker_execution(db, **scope, sequence=2, operation='session.prompt',
+                                payload={'system_prompt': 'REWRITTEN PROMPT'})
+        moved = mutate_worker_execution(db, **scope, sequence=1, operation='compression.context',
+                                         payload={'target': 's'})
+        assert moved['session']['system_prompt'] == 'REWRITTEN PROMPT'
     finally:
         db.close()
 

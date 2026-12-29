@@ -56,10 +56,16 @@ CHILD_SEPARATOR = '/child:'
 # the whole turn: measured 113 KB per read, 614 reads on one managed turn, 67 MB retained
 # until the execution goes terminal (and state.db grows quadratically with turn length).
 #
-# The read is re-derived from the live session row on an exact retry, so the retry contract
-# is unchanged: the same (execution, sequence, digest) still returns the same payload.
-# A MUTATION receipt is never compacted -- its result is the acknowledgement, not a
-# projection, and nothing can re-derive it.
+# The retry RE-DERIVES the projection from the live state, so it is NOT a byte-identical copy
+# of the first attempt: when the state moved between the two calls (the session was
+# rewritten, the lineage grew) the retry returns the projection as it is NOW, and a client
+# that built a compare-and-set on the first attempt's revision must re-read it. A MUTATION
+# receipt is never compacted -- its result is the acknowledgement, not a projection, nothing
+# can re-derive it -- so ITS retry is byte-identical.
+#
+# Rollout: SERVER-FIRST. The marker changes the bytes a read receipt carries, and a server
+# that still speaks the old protocol hands the marker to the client as if it were the
+# payload. Deploy this server to every instance before a client retries a read receipt.
 READ_ONLY_OPERATIONS = frozenset({
     'compression.context',
     'compression.history',
@@ -138,10 +144,20 @@ def compact_terminal_receipts(conn, execution_id):
 
 
 def _compact(conn, execution_id):
+    """Retire every receipt of a terminal execution: the payload it carried is dead weight.
+
+    A read receipt's marker is not a payload, but it is a receipt of the same dead execution:
+    retiring it here is what closes the terminal fence for the marker -- a late replay of a
+    finished execution is refused ``stale_generation`` instead of re-deriving a payload from
+    the live state. The predicate is the read-only operation allowlist itself (no handler
+    result carries an ``op`` key), so only a marker can match it.
+    """
+    marks = ','.join('?' * len(READ_ONLY_OPERATIONS))
     conn.execute("UPDATE worker_receipts SET result_json=? WHERE execution_id=? AND json_valid(result_json) "
                  "AND (json_type(result_json, '$.messages') IS NOT NULL "
-                 "OR json_type(result_json, '$.session') IS NOT NULL)",
-                 (json.dumps(RETIRED_RECEIPT), execution_id))
+                 "OR json_type(result_json, '$.session') IS NOT NULL "
+                 "OR json_extract(result_json, '$.op') IN (" + marks + "))",
+                 (json.dumps(RETIRED_RECEIPT), execution_id, *sorted(READ_ONLY_OPERATIONS)))
 
 
 def retired_receipt(result_json):

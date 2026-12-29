@@ -954,10 +954,13 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
                          operation, payload, handlers):
     """The one worker receipt transaction every ``worker.persist`` family shares.
 
-    An exact (execution, sequence, digest) retry returns the stored result; otherwise the
-    epoch, assignment, live status and next sequence are fenced, ``handlers[operation]`` runs on
-    the transaction connection (it must not commit), and its result is stored as the receipt.
-    ``execution.finish`` is the only operation that makes the execution terminal.
+    An exact (execution, sequence, digest) retry returns the stored result -- for a READ
+    receipt, whose payload was compacted to a marker, that result is RE-DERIVED from the live
+    state and may differ from the first attempt's (the state moved between the two calls);
+    otherwise the epoch, assignment, live status and next sequence are fenced,
+    ``handlers[operation]`` runs on the transaction connection (it must not commit), and its
+    result is stored as the receipt. ``execution.finish`` is the only operation that makes the
+    execution terminal.
     """
     from hermes_state_worker_compression import worker_receipt_assignment
     if type(sequence) is not int or sequence < 1 or not isinstance(operation, str) or operation not in handlers:
@@ -983,6 +986,11 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
             if compacted_read_receipt(old['result_json']):
                 # The stored payload was compacted away (it is a pure projection of durable
                 # state); re-derive it so an exact retry still returns the real result.
+                if row['status'] == 'terminal':
+                    # The execution is finished and its marker was not retired by the terminal
+                    # transition (an older server compacted it): a dead execution's read is not
+                    # re-derivable, so refuse it as the retired copy it stands for.
+                    raise RuntimeStoreError('stale_generation')
                 return handlers[operation](db, conn, session_id, json.loads(encoded))
             return json.loads(old['result_json'])
         if row['status'] not in ('registered', 'running'):
