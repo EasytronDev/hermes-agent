@@ -100,13 +100,45 @@ def write_board_metadata(
     return meta
 
 
+def _assert_slug_not_near_miss(slug: str, *, force: bool = False) -> None:
+    """Refuse a board slug that is a near-miss of an existing board.
+
+    A typo'd slug is a *new directory* that the sweeps' ``*/kanban.db`` glob
+    picks up like any other board, so the typo becomes a live board nobody
+    meant to create.  The syntax rule (``_BOARD_SLUG_RE``) cannot catch this:
+    ``orthestrator-workflow`` is a perfectly legal slug.  This is the
+    near-miss half of the rule — see :mod:`hermes_cli.kanban_db_slug` for the
+    measured threshold and the structural exclusions.
+
+    The rule itself lives in :mod:`hermes_cli.kanban_db_slug`, which BOTH
+    creation paths call (this one and the board-IMPORT path in
+    :mod:`hermes_cli.kanban_transfer`) — a guard that covers one path does
+    not close the others.
+
+    Raises ``ValueError`` so every caller (CLI, dashboard, tools) reports it
+    as a clean message instead of a traceback.
+    """
+    from hermes_cli import kanban_db_slug as kbs
+
+    kbs.assert_board_slug_not_near_miss(slug, force=force)
+
+
 def create_board(
     slug: str, *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, default_workdir: Optional[str] = None,
-    project_id: Optional[str] = None,
+    project_id: Optional[str] = None, force: bool = False,
 ) -> dict:
-    """Create board dir + DB + metadata (``mkdir -p`` semantics: existing board returns its metadata)."""
+    """Create board dir + DB + metadata (``mkdir -p`` semantics: existing board returns its metadata).
+
+    ``force`` skips the near-miss refusal: the operator's escape hatch for a
+    name that reads like a typo but is genuinely intended.
+    """
     normed = _kb._require_slug(slug)
+    # Validate BEFORE write_board_metadata: that call is what mkdirs the board
+    # dir, and a typo'd dir is exactly what the sweeps then glob.  An existing
+    # board is exempt — re-creating it is the idempotent path, not a new one.
+    if not _kb.board_exists(normed):
+        _assert_slug_not_near_miss(normed, force=force)
     # Explicit creation clears any archived tombstone at this slug (left by
     # remove_board(archive=True)) — otherwise _kb.init_db() below would rightly
     # refuse to recreate the archived board's DB (#43243).

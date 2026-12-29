@@ -1310,6 +1310,9 @@ class CreateBoardBody(BaseModel):
     # Project (id or slug) scoping the board: default_workdir mirrors its primary repo, tasks inherit it.
     project_id: Optional[str] = None
     switch: bool = False
+    # Operator escape hatch: create the board even if the slug is a near-miss
+    # of an existing one (a name that reads like a typo but is intentional).
+    force: bool = False
 
 
 class RenameBoardBody(BaseModel):
@@ -1335,6 +1338,9 @@ class ImportBoardBody(BaseModel):
     archive: str  # path to a board .tar.gz on the backend's filesystem
     slug: Optional[str] = None  # override the archive's slug; collisions auto-suffix
     switch: bool = False
+    # Operator escape hatch: import even if the slug is a near-miss of an
+    # existing board (a name that reads like a typo but is intentional).
+    force: bool = False
 
 
 def _board_display_kwargs(p: BaseModel) -> dict[str, Any]:
@@ -1447,7 +1453,8 @@ def create_board_endpoint(payload: CreateBoardBody):
         default_workdir = primary_path
     with _value_error_400():
         meta = kanban_db.create_board(
-            payload.slug, default_workdir=default_workdir, project_id=project_id, **_board_display_kwargs(payload))
+            payload.slug, default_workdir=default_workdir, project_id=project_id,
+            force=payload.force, **_board_display_kwargs(payload))
     if payload.switch:
         with _value_error_400():
             kanban_db.set_current_board(meta["slug"])
@@ -1526,7 +1533,9 @@ async def import_board_endpoint(body: ImportBoardBody):
     if not archive:
         raise HTTPException(status_code=400, detail="archive path is required")
     result = await _run_transfer(
-        lambda: kanban_transfer.import_board(archive, (body.slug or "").strip() or None, activate=body.switch),
+        lambda: kanban_transfer.import_board(
+            archive, (body.slug or "").strip() or None, activate=body.switch, force=body.force,
+        ),
         "POST /boards/import")
     return {**result, "current": kanban_db.get_current_board()}
 
