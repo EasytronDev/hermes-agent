@@ -47,6 +47,35 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+# The worker's receipt budget vs. the owner's write patience, per method.
+#
+# The worker does NOT write the state.db: it asks the owner to, over RPC, and waits
+# for the receipt. The owner keeps retrying that SAME write for its own patience
+# (``SessionDB._WRITE_PATIENCE_S`` / ``SessionDB._TRANSCRIPT_WRITE_PATIENCE_S``) before
+# it gives up, so a worker whose budget is SHORTER -- or merely EQUAL -- abandons a
+# write the owner WOULD have completed: the turn dies with ``worker_receipt_timeout``
+# (exit 1) while the owner's write lands anyway. The budget is the BOTA, not the cause.
+#
+# These two mirror the owner's class attributes; tests/agent/test_worker_receipt_budget.py
+# asserts them EQUAL to the owner's live constants, so the two cannot drift.
+_OWNER_TRANSCRIPT_WRITE_PATIENCE_S = 60.0
+_OWNER_GENERIC_WRITE_PATIENCE_S = 20.0
+# The owner's own work AROUND the write, which the worker also has to wait for: the
+# request hop before the write starts, the write landing AFTER the owner's own deadline
+# (its last BEGIN IMMEDIATE blocks a full 1 s in the writer's busy handler: measured
+# +0.79 s past the deadline), the best-effort WAL checkpoint and the bounded FTS merge
+# it runs AFTER the commit and BEFORE it replies (measured 3.6 s on a 1 GB store:
+# checkpoint 0.34 s + FTS merge 3.2 s), and the reply hop back. 15 s is ~3x that tail.
+_RECEIPT_MARGIN_S = 15.0
+# ``worker.persist`` lands in the owner's TRANSCRIPT write (60 s patience).
+_RECEIPT_BUDGET_S = _OWNER_TRANSCRIPT_WRITE_PATIENCE_S + _RECEIPT_MARGIN_S
+# ``worker.register`` and ``worker.adopt`` land in the owner's GENERIC write (20 s
+# patience) -- ``worker.adopt`` runs on every worker startup. Equal to that patience is
+# NOT enough: the owner can land its write after its own deadline, and the tail it runs
+# before replying pushes the receipt past the worker's budget.
+_RECEIPT_BUDGET_DEFAULT_S = _OWNER_GENERIC_WRITE_PATIENCE_S + _RECEIPT_MARGIN_S
+
+
 def _caller_summary(limit=8):
     """module:function:line of the frames above this store (its own frames skipped), never
     locals or argument values: best-effort callers swallow the guard's raise (#139029)."""
@@ -194,7 +223,8 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(
+                    _RECEIPT_BUDGET_S if method == 'worker.persist' else _RECEIPT_BUDGET_DEFAULT_S)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
