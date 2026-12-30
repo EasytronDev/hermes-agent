@@ -421,7 +421,54 @@ $hit"
   # both sides is pre-existing; a finding only on the head side is the PR's.
   LINT_LOG="$LOG_DIR/pr${PR}-lint.log"
   BASE_LINT_LOG="$LOG_DIR/pr${PR}-lint-base.log"
-  lint_findings() { grep -E '^\s*--> ' "$1" 2>/dev/null | sed 's/.*--> //' | sort -u; }
+  # The findings of the `ruff` lane, keyed by CONTENT and not by LINE
+  # NUMBER.
+  #
+  # A finding that MOVES because the PR added lines above it is the SAME
+  # finding: keying the differential by `file:line:column` reports it as new
+  # (MEASURED: a PR that added 55 lines above an existing RUF100 turned it
+  # into a "new finding" and the lane went red). The key is the RULE, the
+  # MESSAGE and the CODE LINE the finding points at — the three things that
+  # identify the finding independently of where it lives in the file.
+  lint_findings() { # lint_findings <log> -> one content key per finding
+    local log="$1" sect=0
+    # A `scripts/check` report carries its findings inside a `=== ruff ... ===`
+    # section; a bare `ruff check` report carries them nowhere else. Which one
+    # this is decides whether the log is parsed whole or only that section.
+    if grep -aqE '^=== ' "$log" 2>/dev/null; then sect=1; fi
+    tr -d '\000' <"$log" 2>/dev/null | awk -v sect="$sect" '
+      function flush() {
+        if (rule != "") print rule "\t" msg "\t" code
+        rule = ""; msg = ""; code = ""; want = ""
+      }
+      /^=== ruff / { inruff = 1; next }
+      /^=== / { inruff = 0; flush(); next }
+      sect == 1 && inruff == 0 { next }
+      /^[A-Z][A-Z0-9]*[0-9]+ (\[(\*|unsafe)\])? / {
+        flush()
+        rule = $1
+        msg = $0
+        sub(/^[A-Z][A-Z0-9]*[0-9]+ (\[(\*|unsafe)\])? /, "", msg)
+        next
+      }
+      /^ *--> [^:]+:[0-9]+:[0-9]+$/ {
+        loc = $0
+        sub(/^ *--> /, "", loc)
+        n = split(loc, a, ":")
+        want = a[n - 1]
+        next
+      }
+      /^ *[0-9]+ [|] / {
+        num = $1
+        c = $0
+        sub(/^ *[0-9]+ [|] /, "", c)
+        sub(/^[/|] /, "", c)
+        if (want != "" && num == want && code == "") code = c
+        next
+      }
+      END { flush() }
+    ' | sort -u
+  }
 
   if ! gate_env "$VENV/bin/python3" scripts/check --base "$BASE_REF" >"$LINT_LOG" 2>&1; then
     # Red on the head side: is it red on the base side too?
@@ -438,7 +485,18 @@ $hit"
     HEAD_F="$(lint_findings "$LINT_LOG")"
     BASE_F="$(lint_findings "$BASE_LINT_LOG")"
     NEW_F="$(comm -23 <(printf '%s\n' "$HEAD_F") <(printf '%s\n' "$BASE_F") | grep -c . || true)"
-    if [ -z "$BASE_F" ] && [ -n "$HEAD_F" ]; then
+    if ! grep -aqE '^scripts/check: [0-9]+ checks' "$LINT_LOG" 2>/dev/null; then
+      # The head side did not complete: it was NOT measured, so no finding
+      # can be called new. A green over an unmeasured lane is a false green.
+      record fail "python/lint" "the head side could not be measured (scripts/check did not complete) — see $LINT_LOG"
+      tail -20 "$LINT_LOG" | sed 's/^/[gate]   | /'
+    elif ! grep -aqE '^scripts/check: [0-9]+ checks' "$BASE_LINT_LOG" 2>/dev/null; then
+      # The base side did not complete: it was NOT measured. Reporting the
+      # head findings as "new" would blame the PR for a failure of the
+      # tooling — a FALSE red.
+      record fail "python/lint" "the base side could not be measured (scripts/check did not complete on the base) — see $BASE_LINT_LOG"
+      tail -20 "$BASE_LINT_LOG" | sed 's/^/[gate]   | /'
+    elif [ -z "$BASE_F" ] && [ -n "$HEAD_F" ]; then
       record fail "python/lint" "scripts/check: ${NEW_F} finding(s) not present on the base — see $LINT_LOG"
       tail -20 "$LINT_LOG" | sed 's/^/[gate]   | /'
     elif [ "${NEW_F:-0}" -eq 0 ]; then
