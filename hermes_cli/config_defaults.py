@@ -1928,6 +1928,10 @@ DEFAULT_CONFIG = {
         # (no reset_at / resets_in / retry_after) leaves a flat cooldown as the
         # only spacing, and a flat cooldown probes a multi-hour quota wall every
         # base interval for the whole wall.
+        # Overrides the HERMES_KANBAN_RATE_LIMIT_BACKOFF_CAP_SECONDS env var when
+        # set (precedence: config key > env var > built-in default). The cap is a
+        # CEILING, never a floor: set below the base cooldown it stops the wait
+        # growing there, it never shortens the wait below the base.
         "rate_limit_backoff_cap_seconds": None,
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing

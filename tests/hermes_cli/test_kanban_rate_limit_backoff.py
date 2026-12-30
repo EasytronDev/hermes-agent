@@ -171,6 +171,36 @@ def test_rate_limited_still_does_not_count_a_failure(kanban_home, monkeypatch):
         assert task.status == "ready"
 
 
+def test_backoff_cap_below_base_never_shrinks_the_wait(kanban_home, monkeypatch):
+    """A cap BELOW the base must not invert the backoff.
+
+    The operator raised the base to 7200 s (2 h) to space the retries more and
+    left the cap at its default 3600 s (1 h). The old ``min(scaled, cap)``
+    produced 3600 s on EVERY streak: the wait SHRANK from 2 h to 1 h exactly
+    when the quota wall persisted, making the retry more aggressive than the
+    flat cooldown — the opposite of what the backoff is for. The cap is a
+    CEILING, never a floor, so the effective ceiling is ``max(cap, base)``.
+    """
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "7200")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_BACKOFF_CAP_SECONDS", "3600")
+    now = 5_000_000
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="rl-cap-below-base", assignee="a")
+
+        series = []
+        for i in range(3):
+            _seed_rate_limited(conn, tid, ended_at=now - 3600 * i)
+            series.append(kbd._effective_rate_limit_cooldown(conn, tid, 7200))
+
+        # The exact series: the effective ceiling is max(3600, 7200) = 7200, so
+        # the wait stays at the base and never drops below it.
+        assert series == [7200, 7200, 7200]
+        # ... and the two invariants the cap inversion broke.
+        assert series == sorted(series)          # monotonic
+        assert all(wait >= 7200 for wait in series)  # never below the base
+
+
 def test_streak_helper_counts_only_consecutive(kanban_home):
     """The streak helper stops at the first different outcome."""
     now = 5_000_000

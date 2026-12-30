@@ -351,9 +351,11 @@ def _kanban_config_int(key: str) -> Optional[int]:
 def _resolve_rate_limit_cooldown_seconds() -> int:
     """``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS`` (0 = next tick, for tests) else default.
 
-    ``kanban.rate_limit_cooldown_seconds`` in ``config.yaml`` wins over the env
-    var when it is set: the env var is the process-level knob (and the only one
-    a container can set), the config key is the operator-facing one. Precedence:
+    PRECEDENCE (config key > env var > built-in default): ``kanban.rate_limit_cooldown_seconds``
+    in ``config.yaml`` wins over the env var when it is set. The env var is the
+    process-level knob (and the only one a container can set), the config key is
+    the operator-facing one — so a ``config.yaml`` that sets the key SILENTLY
+    overrides the operator's container-level env var. Precedence:
     config key > env var > built-in default.
     """
     configured = _kanban_config_int("rate_limit_cooldown_seconds")
@@ -365,9 +367,15 @@ def _resolve_rate_limit_cooldown_seconds() -> int:
 def _resolve_rate_limit_backoff_cap_seconds() -> int:
     """Ceiling for the exponential backoff on consecutive rate-limited runs.
 
+    PRECEDENCE (config key > env var > built-in default):
     ``kanban.rate_limit_backoff_cap_seconds`` in config.yaml wins over the
-    ``HERMES_KANBAN_RATE_LIMIT_BACKOFF_CAP_SECONDS`` env var. 0 disables the
-    backoff (every retry waits the base cooldown).
+    ``HERMES_KANBAN_RATE_LIMIT_BACKOFF_CAP_SECONDS`` env var — a config.yaml
+    that sets the key SILENTLY overrides the operator's container-level env var.
+    0 disables the backoff (every retry waits the base cooldown).
+
+    The cap is a CEILING, never a floor: a cap below the base cooldown does
+    not shorten the wait below the base (see
+    ``_effective_rate_limit_cooldown``), it only stops the growth there.
     """
     configured = _kanban_config_int("rate_limit_backoff_cap_seconds")
     if configured is not None and configured >= 0:

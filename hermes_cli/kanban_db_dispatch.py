@@ -1572,8 +1572,15 @@ def _consecutive_rate_limited_runs(
 
     Counts back from the newest finished run and stops at the first run with a
     different outcome (a crash or a completion supersedes the quota streak, so
-    the next rate-limit starts a fresh backoff). ``limit`` bounds the scan so a
-    card with thousands of runs cannot make the guard expensive.
+    the next rate-limit starts a fresh backoff).
+
+    ``limit`` bounds how many rows this scan EXAMINES — the streak stops at the
+    first different outcome anyway, so it never walks the whole window. It does
+    NOT bound the query's cost: the rows are ordered by ``ended_at`` while
+    ``idx_runs_task`` indexes ``(task_id, started_at)``, so SQLite sorts that
+    card's finished runs before the LIMIT applies. A card with thousands of
+    runs therefore pays that sort on every tick. The query and this docstring
+    must agree: what runs below is ``ORDER BY ended_at DESC LIMIT ?``.
     """
     rows = conn.execute(
         "SELECT outcome FROM task_runs "
@@ -1605,6 +1612,15 @@ def _effective_rate_limit_cooldown(
 
     A cap of 0 disables the backoff (every retry waits the base cooldown), and
     so does a base cooldown of 0 (the whole path is disabled there).
+
+    The cap is a CEILING, never a floor. An operator who raises the base
+    cooldown above the cap (base=7200 with the default cap=3600) must never get
+    a wait SHORTER than the base: that would make the retry MORE aggressive
+    than the flat cooldown exactly when the quota wall persists — the opposite
+    of what the backoff is for. The effective ceiling is therefore
+    ``max(cap, base_cooldown)``, so with cap < base the series stays at the
+    base (7200, 7200, ...) instead of collapsing to the cap (3600, 3600, ...).
+    An operator who wants the wait to grow past the base raises the cap too.
     """
     if base_cooldown <= 0:
         return base_cooldown
@@ -1614,10 +1630,12 @@ def _effective_rate_limit_cooldown(
     streak = _consecutive_rate_limited_runs(conn, task_id)
     if streak <= 1:
         return base_cooldown
-    # base * 2**(streak-1), saturating at the cap; the shift is bounded so a
-    # long streak cannot build a huge integer.
+    # base * 2**(streak-1), saturating at the effective cap; the shift is
+    # bounded so a long streak cannot build a huge integer. The ceiling is
+    # max(cap, base): a cap below the base would otherwise SHORTEN the wait
+    # below the flat cooldown the operator asked for.
     scaled = base_cooldown << min(streak - 1, 30)
-    return min(scaled, cap)
+    return min(scaled, max(cap, base_cooldown))
 
 
 def check_respawn_guard(
