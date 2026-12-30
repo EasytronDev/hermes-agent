@@ -50,7 +50,10 @@ REPO="${GATE_REPO:-EasytronDev/hermes-agent}"
 BASE_REF="${GATE_BASE_REF:-fork/main}"
 CLONE="${GATE_CLONE:-/opt/data/patches/hermes-agent-runtime-6feb3b1140}"
 WT_ROOT="${GATE_WT_ROOT:-/opt/data/patches/hermes-agent-runtime-6feb3b1140-wt}"
-VENV="${GATE_VENV:-/opt/data/profiles/devops/cache/scratch/gate-runtime/venv}"
+# The DEFAULT venv/log dir must be DURABLE, not inside the profile's scratch/:
+# scratch/ is pruned after 24h idle, and a gate whose venv vanished re-creates it
+# from scratch (slow) or fails outright. The runner also pins GATE_VENV/GATE_LOG_DIR.
+VENV="${GATE_VENV:-/opt/data/scripts/gate-runtime/venv}"
 UV_BIN="${GATE_UV:-/opt/data/tools/uv-0.13.5-linux-x64/uv}"
 UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-/opt/data/profiles/devops/home/.local/share/uv/python}"
 UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/data/profiles/devops/home/.cache/uv}"
@@ -183,12 +186,24 @@ esac
 cd "$WT" || fail "cannot enter $WT"
 log "venv: $VENV (base $("$VENV/bin/python3" -c 'import sys;print(sys.base_prefix)'))"
 
-# pytest must exist. `--locked` reproduces the exact set from uv.lock.
-if ! "$VENV/bin/python3" -c 'import pytest' >/dev/null 2>&1; then
+# The dependency set must exist. `--locked` reproduces the exact set from uv.lock.
+# The guard checks MORE than pytest: `aiohttp` is an `--extra all` member, and a venv
+# that has pytest but NOT aiohttp makes the gateway tests die on IMPORT — which the
+# gate's own summary parse reads as "0 failed" (the FALSE GREEN this gate exists to
+# catch). Probing a module from the extra set is what forces the full sync.
+if ! "$VENV/bin/python3" -c 'import pytest, aiohttp' >/dev/null 2>&1; then
   log "installing the locked dependency set (pytest included) into the isolated venv"
   export UV_PYTHON_INSTALL_DIR UV_CACHE_DIR
   export UV_PROJECT_ENVIRONMENT="$VENV"
-  "$UV_BIN" sync --locked --python 3.14 --group dev --no-install-project \
+  # The dependency set MUST match CI's (tests.yml:389): CI installs
+  # `--extra all --group dev --extra anthropic --extra mistral --extra fal
+  #  --extra modal --extra daytona --extra parallel-web --extra keychain`.
+  # Installing ONLY `--group dev` left `aiohttp` (an `all` extra member) out of the
+  # venv, so tests/gateway/test_kanban_notifier_served_apiserver_wake.py died on
+  # IMPORT — which the gate's own parse reported as "0 failed" (a FALSE GREEN).
+  "$UV_BIN" sync --locked --python 3.14 --extra all --group dev --extra anthropic \
+    --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web \
+    --extra keychain --no-install-project \
     >/dev/null 2>&1 || fail "uv sync --locked failed"
 fi
 "$VENV/bin/python3" -c 'import pytest' >/dev/null 2>&1 \
@@ -209,7 +224,7 @@ CHECKS_PASSED=0
 CHECKS_FAILED=0
 CHECKS_SKIPPED=0
 LANE_SUMMARY=""
-LOG_DIR="${GATE_LOG_DIR:-/opt/data/profiles/devops/cache/scratch/gate-runtime/logs}"
+LOG_DIR="${GATE_LOG_DIR:-/opt/data/scripts/gate-runtime/logs}"
 mkdir -p "$LOG_DIR"
 
 record() { # record <status> <lane> <detail>
