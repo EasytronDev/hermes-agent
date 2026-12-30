@@ -81,6 +81,11 @@ def _sql_literal(text: str) -> str:
 QUEUED_PROMPT_METADATA_KEY = "_queued_prompt"
 
 
+# ``display_metadata = <this>`` merges a JSON object parameter into the column (its keys win, a null value
+# removes a key): a row-addressed rewrite must not wipe a key another writer added meanwhile (a reaction).
+_MERGE_DISPLAY_META = "json_patch(CASE WHEN json_valid(display_metadata) THEN display_metadata ELSE '{}' END, COALESCE(?, '{}'))"
+
+
 def _sql_json_extract(expression: str, path: str) -> str:
     """Build a non-throwing JSON marker lookup for a JSON TEXT column."""
 
@@ -286,7 +291,8 @@ def _sql_session_last_active_by_id(session_id_expr: str) -> str:
 # (schema_read_probe_statements), never by this number, and its catch-up is the declarative
 # executescript(SCHEMA_SQL) + _reconcile_columns() every writable open already runs (additive,
 # idempotent). The bump only records that the declared shape changed; a new table or column needs no bump.
-SCHEMA_VERSION = 32
+# v33: data-only — re-tag delegate subagent rows that lost ``_delegate_from`` (see _run_data_migrations).
+SCHEMA_VERSION = 33
 
 # Auto-maintenance VACUUMs only above this freelist fraction; below it a rewrite costs more I/O than it returns.
 # Auto-maintenance only VACUUMs when at least this fraction of the database file is reclaimable (``PRAGMA
@@ -629,6 +635,25 @@ CREATE TABLE IF NOT EXISTS worker_executions (
 -- inside the write transaction; without this each probe scanned the whole (only-growing) table.
 CREATE INDEX IF NOT EXISTS idx_worker_executions_session_status
     ON worker_executions(session_id, status);
+-- Status-only probes filter on status with no session_id, so the (session_id, status)
+-- index above cannot serve them: SQLite fell back to a SCAN of worker_executions.
+-- That table grows by one row per worker run, so the scan grows with it. A
+-- status-leading index turns the probe into a SEARCH.
+--
+-- The index is PARTIAL (status != 'terminal') on purpose. A full (status) index also
+-- holds every terminal row, and the planner then prefers it for the lineage probe
+-- (hermes_state_runtime_workers.worker_states), whose WHERE clause lists exactly the
+-- non-terminal statuses. That index is not covering -- it carries status but not
+-- session_id -- so each matching row costs a table lookup: measured on 300k
+-- executions the lineage probe went from 1,36 ms to 83,80 ms (61x) and its plan
+-- changed from "USING COVERING INDEX idx_worker_executions_session_status" to
+-- "USING INDEX idx_worker_executions_status". The partial index holds only the
+-- non-terminal rows, so it never displaces the covering index for the lineage
+-- probe (measured: plan stays on the covering index, 1,21 ms) while still serving
+-- the status-only probes (the gateway's "is a managed worker live" check,
+-- status != 'terminal') as an indexed lookup.
+CREATE INDEX IF NOT EXISTS idx_worker_executions_status
+    ON worker_executions(status) WHERE status != 'terminal';
 CREATE TABLE IF NOT EXISTS worker_receipts (
     execution_id TEXT NOT NULL REFERENCES worker_executions(execution_id) ON DELETE RESTRICT,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
@@ -792,6 +817,15 @@ BEGIN
     -- An in-place rewrite (prompt expansion, multimodal context, a redaction) moves neither the
     -- active row count nor the highest id; this write-side revision is what a transcript-derived
     -- cache keys on (conversation_revision). Whoever wrote the row, old builds included.
+    UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
+END;
+DROP TRIGGER IF EXISTS messages_display_revision_update;
+CREATE TRIGGER IF NOT EXISTS messages_display_revision_update
+AFTER UPDATE OF codex_reasoning_items, codex_message_items, display_kind, display_metadata ON messages
+BEGIN
+    -- A reaction, a display rewrite or checkpoint pruning: a transcript poller's cursor
+    -- (transcript_cursor_state) keys on these too. Its own name, so an older build's open, which
+    -- recreates the trigger above with that build's column list, leaves this one in place.
     UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
 END;
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
@@ -1126,12 +1160,6 @@ BEGIN
                   WHERE id = new.session_id AND {FTS_TRIGRAM_SESSION_SQL});
 END;
 """
-
-_FTS_CJK_TRIGGERS = ("messages_fts_cjk_insert", "messages_fts_cjk_delete", "messages_fts_cjk_update")
-
-# Set when a tokenizer-less process dropped the cjk triggers to keep writes alive: the cjk index is missing rows
-# and must not serve reads until `hermes sessions optimize-storage` rebuilds it on a capable host.
-FTS_CJK_STALE_KEY = "fts_cjk_stale"
 
 # Set when a base/trigram FTS index was detached after runtime corruption; startup must rebuild the complete
 # index before reinstalling sync triggers (rows written while they were absent leave an unknown gap).

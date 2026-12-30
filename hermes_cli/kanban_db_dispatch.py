@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import signal
@@ -31,6 +32,8 @@ from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
 
+_log = logging.getLogger(__name__)
+
 
 # After this many consecutive non-success attempts on a task/profile the
 # dispatcher parks the task in ``blocked`` with a reason — prevents retry storms.
@@ -47,34 +50,13 @@ KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
 # (two default dispatch ticks).
 TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 
-# ---------------------------------------------------------------------------
-# Respawn guard constants
-# ---------------------------------------------------------------------------
-
-# Patterns in last_failure_error that indicate a quota / auth blocker.
-# These errors won't resolve by retrying immediately — auto-block instead.
-# The auth family is a curated list, not an open `auth\w*` stem: that stem
-# also matched ordinary English words like "author"/"authored"/"authoring"/
-# "authoritative" in worker progress prose, parking a healthy card forever
-# (#117009).
-_RESPAWN_BLOCKER_RE = re.compile(
-    r"\b(quota|rate[\s_\-]?limit|429|403|"
-    r"auth|authenticat(?:e|es|ed|ing|ion)|authoriz(?:e|es|ed|ing|ation)|"
-    r"authoris(?:e|es|ed|ing|ation)|authz|"
-    r"unauthorized|forbidden|billing|subscription|"
-    r"access[\s_]denied|permission[\s_]denied|"
-    r"invalid[\s_]api[\s_]key)\b",
-    re.IGNORECASE,
-)
-
-# Within this window a completed run counts as "recent proof"; don't re-spawn.
-_RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
-
 # Cooldown after a rate-limited (quota-wall) requeue before re-spawning. Without
 # it the task would re-spawn on the very next tick and bounce off the same quota
 # wall, burning a worker slot every tick for hours. Overridable via
 # ``kanban.rate_limit_cooldown_seconds`` in config.yaml or the
-# ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS`` env var.
+# ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS`` env var. The per-card jitter that keeps
+# the cards that hit the wall together from coming back together lives in
+# ``kanban_db_dispatch_cooldown``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
 # Ceiling for the exponential backoff applied to CONSECUTIVE rate-limited runs
@@ -88,14 +70,12 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 # ``kanban.rate_limit_backoff_cap_seconds``.
 DEFAULT_RATE_LIMIT_BACKOFF_CAP_SECONDS = 3600  # 1 hour
 
-# Within this window a GitHub PR URL in a comment blocks re-spawn.
-_RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
-
-_RESPAWN_GUARD_PR_URL_RE = re.compile(
-    r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
-    re.IGNORECASE,
-)
-
+# ---------------------------------------------------------------------------
+# The respawn guard (and the rate-limit cooldown it schedules against) lives
+# in ``kanban_db_dispatch_cooldown`` — it is re-exported at the bottom of this
+# module so ``kanban_db`` and the callers keep their import path. The backoff
+# that stretches that cooldown lives there too.
+# ---------------------------------------------------------------------------
 
 @dataclass
 class DispatchResult:
@@ -999,19 +979,9 @@ _PROTOCOL_VIOLATION_ERROR = (
 )
 
 
-# Rich panel/rule chrome around the rendered response, and the CLI's own preamble lines.
-_LOG_CHROME = re.compile(r"[─━═╭╮╰╯│┃┌┐└┘]+|☤\s*Hermes")
-
-
-def _exit_summary_marker() -> str:
-    """The CLI exit-summary header (``cli_session_mixin.show_exit_summary``), in the active language."""
-    from agent.i18n import t
-    return t("cli.session.exit_resume_hint")
-
-
-def _log_noise_prefixes() -> tuple[str, ...]:
-    from agent.i18n import t
-    return ("session_id:", "Query:", t("cli.chat.initializing_agent"))
+# The worker's exit-trailer marker is the only log vocabulary left here; the
+# chrome stripping and the capture itself live in
+# ``hermes_cli.kanban_db_dispatch_capture``.
 
 
 def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
@@ -1021,30 +991,20 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     (``_default_spawn``), so when it exits without a terminal board call the
     reason is usually sitting there: the model's own explanation of why it could
     not comply (#88603), or the rendered provider error (#46593). The reap used to
-    discard it in favour of a canned message on every retry. Trims the CLI exit
-    summary, rule lines and the ``session_id:`` trailer; returns "" (never raises)
-    on a missing/empty log.
+    discard it in favour of a canned message on every retry. Returns "" (never
+    raises) on a missing/empty log.
+
+    The capture itself lives in ``hermes_cli.kanban_db_dispatch_capture``: it
+    reads a generous slice of the log and keeps the worker's own MEASUREMENT
+    instead of the CLI/board chrome that ends the log. The old 400-byte tail
+    was chrome 73% of the time, which made an empty run look informative.
 
     ``board`` must come from the dispatching tick: ambient current-board resolution
     is wrong for every board but the one the dispatcher thread happens to call
     "current", so the log would silently not be found.
     """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
-    except Exception:
-        return ""
-    if not raw:
-        return ""
-    raw = _EXIT_TRAILER_RE.sub("", raw)
-    cut = raw.rfind(_exit_summary_marker())
-    if cut != -1:
-        raw = raw[:cut]
-    lines = []
-    for ln in raw.splitlines():
-        ln = _LOG_CHROME.sub("", ln).strip()
-        if ln and not ln.startswith(_log_noise_prefixes()):
-            lines.append(ln)
-    return " ".join(lines)[-400:]
+    from hermes_cli.kanban_db_dispatch_capture import worker_final_output
+    return worker_final_output(task_id, board=board)
 
 
 @dataclass
@@ -1131,7 +1091,20 @@ def _classify_dead_worker_exit(
             kind, code,
             f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
             "rate_limited",
-            {"pid": pid, "claimer": claimer, "exit_code": code},
+            {
+                "pid": pid, "claimer": claimer, "exit_code": code,
+                # This card's OWN respawn offset, drawn once and persisted on
+                # the run: the guard lets it back in only after the cooldown
+                # AND this offset are up. Without it every card that hit the
+                # same wall in the same second came back in the same second
+                # and the fleet re-created the burst that hit the wall. (The
+                # wall itself is the provider's closed plan budget — spreading
+                # the respawn changes WHEN the fleet finds it, not WHETHER it
+                # is there; see the module docstring.)
+                "respawn_jitter_seconds": _kbdc.draw_respawn_jitter_seconds(
+                    _kbdc.resolve_rate_limit_cooldown_jitter_seconds()
+                ),
+            },
             rate_limited=True,
         )
     if kind == "terminal_provider":
@@ -1156,6 +1129,12 @@ def _classify_dead_worker_exit(
     if code is not None and kind != "unknown":
         event_payload["exit_kind"] = kind
         event_payload["exit_code"] = code
+    # The sweep reclaims N dead workers at once and requeues them all; this
+    # card's own offset keeps the next tick from relaunching all of them into
+    # the same broken dependency in the same second.
+    event_payload["respawn_jitter_seconds"] = _kbdc.draw_respawn_jitter_seconds(
+        _kbdc.resolve_crash_respawn_jitter_seconds()
+    )
     return _DeadWorker(kind, code, error_text, "crashed", event_payload)
 
 
@@ -1565,223 +1544,6 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
-def _consecutive_rate_limited_runs(
-    conn: sqlite3.Connection, task_id: str, *, limit: int = 32,
-) -> int:
-    """How many of the task's most recent finished runs were ``rate_limited``.
-
-    Counts back from the newest finished run and stops at the first run with a
-    different outcome (a crash or a completion supersedes the quota streak, so
-    the next rate-limit starts a fresh backoff).
-
-    ``limit`` bounds how many rows this scan EXAMINES — the streak stops at the
-    first different outcome anyway, so it never walks the whole window. It does
-    NOT bound the query's cost: the rows are ordered by ``ended_at`` while
-    ``idx_runs_task`` indexes ``(task_id, started_at)``, so SQLite sorts that
-    card's finished runs before the LIMIT applies. A card with thousands of
-    runs therefore pays that sort on every tick. The query and this docstring
-    must agree: what runs below is ``ORDER BY ended_at DESC LIMIT ?``.
-    """
-    rows = conn.execute(
-        "SELECT outcome FROM task_runs "
-        "WHERE task_id = ? AND ended_at IS NOT NULL "
-        "ORDER BY ended_at DESC LIMIT ?",
-        (task_id, limit),
-    ).fetchall()
-    streak = 0
-    for row in rows:
-        if row["outcome"] == "rate_limited":
-            streak += 1
-            continue
-        break
-    return streak
-
-
-def _effective_rate_limit_cooldown(
-    conn: sqlite3.Connection, task_id: str, base_cooldown: int,
-) -> int:
-    """The cooldown this card must wait, given how long the quota wall has lasted.
-
-    The base cooldown applies to the first rate-limited run. Each CONSECUTIVE
-    rate-limited run of the same card doubles it (``base * 2**(streak-1)``),
-    capped at ``kanban.rate_limit_backoff_cap_seconds``. A provider that states
-    no reset window leaves the flat cooldown as the only spacing, and a flat
-    cooldown probes a multi-hour wall every base interval for the whole wall;
-    the backoff keeps the first probe prompt and stretches as the wall proves
-    persistent.
-
-    A cap of 0 disables the backoff (every retry waits the base cooldown), and
-    so does a base cooldown of 0 (the whole path is disabled there).
-
-    The cap is a CEILING, never a floor. An operator who raises the base
-    cooldown above the cap (base=7200 with the default cap=3600) must never get
-    a wait SHORTER than the base: that would make the retry MORE aggressive
-    than the flat cooldown exactly when the quota wall persists — the opposite
-    of what the backoff is for. The effective ceiling is therefore
-    ``max(cap, base_cooldown)``, so with cap < base the series stays at the
-    base (7200, 7200, ...) instead of collapsing to the cap (3600, 3600, ...).
-    An operator who wants the wait to grow past the base raises the cap too.
-    """
-    if base_cooldown <= 0:
-        return base_cooldown
-    cap = _kb._resolve_rate_limit_backoff_cap_seconds()
-    if cap <= 0:
-        return base_cooldown
-    streak = _consecutive_rate_limited_runs(conn, task_id)
-    if streak <= 1:
-        return base_cooldown
-    # base * 2**(streak-1), saturating at the effective cap; the shift is
-    # bounded so a long streak cannot build a huge integer. The ceiling is
-    # max(cap, base): a cap below the base would otherwise SHORTEN the wait
-    # below the flat cooldown the operator asked for.
-    scaled = base_cooldown << min(streak - 1, 30)
-    return min(scaled, max(cap, base_cooldown))
-
-
-def check_respawn_guard(
-    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
-) -> Optional[str]:
-    """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
-
-    Called per ready/review row before any claim attempt. Priority order:
-    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — within the cooldown; never counted),
-    ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
-    checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
-    ``last_failure_error`` that would otherwise park the task forever — that
-    path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window, unless
-    a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
-    handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
-    passes own those.
-    """
-    row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        return None
-
-    now = int(time.time())
-
-    # 1. Rate-limit cooldown — see docstring for why this precedes blocker_auth.
-    #    LATEST run only: a newer crash/completion supersedes the rate-limit run.
-    #    An infrastructure spawn refusal (#114720) shares the cooldown: the host
-    #    condition is not the card's, so it retries forever, spaced, and never
-    #    reaches the breaker.
-    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
-    latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
-        "WHERE task_id = ? AND ended_at IS NOT NULL "
-        "ORDER BY ended_at DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if latest_run is not None and latest_run["outcome"] == "spawn_failed":
-        if rl_cooldown > 0 and _kb._json_dict(latest_run["metadata"]).get("infrastructure"):
-            ended_at = _kb._to_epoch(latest_run["ended_at"])
-            if ended_at is not None and (now - ended_at) < rl_cooldown:
-                return "infrastructure_cooldown"
-    if latest_run is not None and latest_run["outcome"] == "rate_limited":
-        if rl_cooldown <= 0:
-            # Cooldown disabled — respawn immediately, skipping blocker_auth so
-            # the stamped rate-limit text doesn't re-trap the task.
-            return None
-        # Consecutive rate-limited runs of THIS card stretch the wait: the first
-        # probe waits the base cooldown, each further one doubles it up to the
-        # backoff cap. A provider that states no reset window (no reset_at /
-        # resets_in / retry_after) otherwise leaves a flat cooldown probing a
-        # multi-hour quota wall every base interval for the whole wall.
-        effective = _effective_rate_limit_cooldown(conn, task_id, rl_cooldown)
-        ended_at = _kb._to_epoch(latest_run["ended_at"])
-        if ended_at is not None and (now - ended_at) < effective:
-            return "rate_limit_cooldown"
-        # Cooldown elapsed — return early so blocker_auth doesn't catch the
-        # stamped rate-limit text; this path intentionally retries forever
-        # (spaced by the cooldown) until quota returns or a real run supersedes it.
-        return None
-
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
-    err = _kb._lossy_text(row["last_failure_error"])
-    latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
-        return "blocker_auth"
-
-    # Review-lane spawns stop here: a recent completed run and a fresh PR URL
-    # are the canonical *inputs* to a review handoff, not duplicate-work signals.
-    if lane == "review":
-        return None
-
-    # 3. Completed run within guard window. Exception: an explicit re-queue
-    #    AFTER that success (done→ready drag, re-promotion, unblock, reclaim) is
-    #    a deliberate "run it again" — otherwise a manual done→ready would sit
-    #    silently held until the window elapses.
-    success = max((t for t, _ in _rows_since(
-        conn, "task_runs", task_id, now - _RESPAWN_GUARD_SUCCESS_WINDOW, "AND outcome = 'completed'")), default=None)
-    if success is not None and not any(_rows_since(
-            conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
-        return "recent_success"
-
-    # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
-        # Strictly after: a same-second tie stays guarded (fail closed).
-        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
-            return None
-        return "active_pr"
-
-    return None
-
-
-_GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
-
-
-def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,
-                cols: str = "", strict: bool = False, unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
-    """``(epoch, row)`` for ``task_id``'s ``table`` rows timed at/after ``since`` (after, if ``strict``).
-    SQLite sorts TEXT above every INTEGER, so the indexed range also returns every text stamp (written
-    outside the mutators, #97455); those are decided on their parsed epoch. An unreadable time is
-    dropped (never guards or lifts) unless the caller substitutes ``unreadable``."""
-    col = _GUARD_TIME_COLS[table]
-    sql = f"SELECT {col}{cols} FROM {table} WHERE task_id = ? {where} AND {col} {'>' if strict else '>='} ?"
-    for row in conn.execute(sql, (task_id, since)):
-        t = _kb._to_epoch(row[0])
-        t = unreadable if t is None else t
-        if t is not None and (t > since if strict else t >= since):
-            yield t, row
-
-
-def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
-    """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
-    a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
-    --reclaim``), an unassign, or the dispatcher's own
-    ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
-    the very implementer that opened the PR. Events without ``from`` (written
-    before it was recorded) are not trusted as handoffs — fail closed."""
-    if kind != "assigned":
-        return True
-    data = _kb._json_or(payload, {})
-    if not isinstance(data, dict) or data.get("source") == "kanban.default_assignee":
-        return False
-    to = data.get("assignee")
-    return bool(to) and "from" in data and data["from"] != to
-
-
 def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
     """``hermes_cli.profiles.profile_exists``, or ``None`` when it cannot be
     imported (local import avoids a cycle; callers fall back to trusting the
@@ -2188,7 +1950,8 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
-    guard_reason = check_respawn_guard(conn, task_id, lane=lane)
+    guard_release: dict = {}
+    guard_reason = check_respawn_guard(conn, task_id, lane=lane, release_detail=guard_release)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
@@ -2202,6 +1965,12 @@ def _dispatch_lane_task(
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
+    if guard_release and not dry_run:
+        # The guard RELEASED the card (a PR that GitHub already reports as
+        # merged/closed). Record why, so the spawn does not look like an
+        # unexplained duplicate: the trail names the PR that was already done.
+        with _kb.write_txn(conn):
+            _kb._append_event(conn, task_id, "respawn_guard_released", dict(guard_release))
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
@@ -3053,3 +2822,10 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
+
+# The respawn guard + the per-card respawn jitter it schedules against. Imported
+# last for the same late-binding reason: ``kanban_db_dispatch_cooldown`` imports
+# ``kanban_db`` at ITS bottom, and ``kanban_db`` imports this module at its
+# bottom. The names below must exist before this line runs.
+from hermes_cli import kanban_db_dispatch_cooldown as _kbdc
+from hermes_cli.kanban_db_dispatch_cooldown import check_respawn_guard

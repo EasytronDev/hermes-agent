@@ -448,6 +448,15 @@ _GENERIC_ENTITLEMENT_MESSAGES = {
 _ENTITLEMENT_ERROR_CODES = frozenset(_GENERIC_ENTITLEMENT_MESSAGES) | {
     "subscription_expired", "no_usable_credits", "account_missing", "member_spend_cap_exceeded"}
 
+# Credential-cause codes: the stable token that says WHICH credential failure this was. The
+# rendered text is what a board stores in ``last_failure_error``, and without the token
+# "no key was sent" and "the key was refused" both read as "rejected your API key".
+_CREDENTIAL_CAUSE_CODES = frozenset({
+    "missing_api_key",       # the runtime refused before the request: NO key was sent
+    "invalid_api_key",       # a key was sent and the provider rejected it
+    "pool_credential_invalid",  # the key came from a pool row that cannot be a key
+})
+
 
 def format_auth_error(error: Exception) -> str:
     """Map auth failures to concise user-facing guidance."""
@@ -467,6 +476,13 @@ def format_auth_error(error: Exception) -> str:
             return generic
     if error.code == "temporarily_unavailable":
         return f"{error} Please retry in a few seconds."
+    # A credential failure names its cause in a stable token, so the text that reaches a board
+    # (``last_failure_error``) says WHICH failure it was: no key was sent
+    # (``missing_api_key``) against a key that was sent and refused (``invalid_api_key``).
+    # Without it both read as "rejected your API key" and a corrected cause is indistinguishable
+    # from a wall no retry heals.
+    if error.code in _CREDENTIAL_CAUSE_CODES:
+        return f"{error} Details: {error.code}"
     return str(error)
 
 
@@ -2087,11 +2103,10 @@ def _external_process_spec(
         profile = None
     command_env_vars = tuple(getattr(profile, "process_command_env_vars", ()) or ())
     args_env_var = str(getattr(profile, "process_args_env_var", "") or "")
-    command = (next((v for v in (os.getenv(var, "").strip() for var in command_env_vars) if v), "")
-               or str(getattr(profile, "process_command", "") or ""))
+    from hermes_cli.auth_external_process import external_process_command, resolve_external_process_command
+    command = external_process_command(profile)
     raw_args = os.getenv(args_env_var, "").strip() if args_env_var else ""
     args = shlex.split(raw_args) if raw_args else list(getattr(profile, "process_args", ()) or [])
-    from hermes_cli.auth_external_process import resolve_external_process_command
     return command, args, base_url, resolve_external_process_command(command), command_env_vars
 
 

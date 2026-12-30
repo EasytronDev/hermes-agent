@@ -75,6 +75,21 @@ OPEN_TURN_TAIL_ROLES = frozenset({"user", "tool"})
 FAILED_TURN_DISPLAY_KIND = "failed_turn"
 
 
+# ---- safety-refused turn, retained for display only -------------------------------------------
+# A content-policy refusal is deterministic for the unchanged conversation (the filter judges the
+# whole thread), so the whole refused turn leaves the MODEL's context — otherwise every later
+# message re-trips the filter and the chat locks (the "stuck session" report). But the user keeps
+# SEEING their message: the user row is retained in the DISPLAY projection (never the model read)
+# and tagged with this display_kind, while the raw tool rounds + refusal detail collapse into
+# CONTENT_REFUSED_NOTICE. Rendered cross-surface (Desktop, CLI/TUI, ACP) as a greyed block.
+CONTENT_REFUSED_DISPLAY_KIND = "content_refused"
+CONTENT_REFUSED_NOTICE = (
+    "This message was refused by the model's safety filter — try a different query."
+)
+# messages.display_metadata key carrying the stored notice, so every surface renders one copy.
+CONTENT_REFUSED_METADATA_KEY = "content_refused"
+
+
 def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     """``FAILED_TURN_DISPLAY_KIND`` for a boundary row persisted before the closers typed it
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
@@ -260,9 +275,35 @@ _AUTH_COPY: dict[str, str] = {
     ),
 }
 
+# The credential cause, said in one line and carrying a stable token. The auth copy above reads
+# the same for every credential failure, so a board could not tell "the key was rejected" from
+# "no key was sent" — the runtime says so itself (``hermes_cli/runtime_provider_missing_key.py``:
+# "the refusal reads 'rejected your API key' although no key was sent"). The cause token rides
+# the rendered error text, which is what the Kanban dispatcher stores in ``last_failure_error``:
+# a card whose cause was corrected can then be promoted, a quota wall cannot.
+_AUTH_CAUSE_COPY: dict[str, str] = {
+    "missing_api_key": (
+        "No API key was sent: {label} has no usable credential for this profile. "
+        "Set it in Settings → Providers, or run `hermes setup` in a terminal. "
+        "Details: missing_api_key"
+    ),
+    "invalid_api_key": (
+        "The API key sent to {label} was rejected by the provider. "
+        "Update it in Settings → Providers, or run `hermes setup` in a terminal. "
+        "Details: invalid_api_key"
+    ),
+    "pool_credential_invalid": (
+        "The credential sent to {label} came from the credential pool and cannot be a key for it "
+        "(it is malformed), so the provider rejected it. Re-add the key in Settings → Providers, "
+        "or run `hermes setup` in a terminal. Details: pool_credential_invalid"
+    ),
+}
+
 CONTENT_POLICY_NEXT_STEPS = (
-    "Try rewording your message or removing sensitive attachments, or switch to another "
-    "model with /model."
+    "That message has been left out of this conversation, so you're not stuck — just ask "
+    "something else and you can keep going. Rewording it, removing any sensitive attachments, "
+    "or switching models with /model can also help. If a later message is refused too, start a "
+    "new chat with /new (in a Bot Chat, Archive it from its tab menu)."
 )
 
 # ---- one reason → "what happened" gloss, shared by cron, subagent and chat notices ------------
@@ -445,7 +486,16 @@ def oauth_relogin_command(provider: Any) -> str:
     slug = str(provider or "").strip().lower()
     if slug == "nous":
         return f"hermes {profile_cli_selector()}portal"
+    if _login_owned_by_external_cli(slug):
+        # `auth add` refuses a plugin with no auth_handler; the model flow runs the vendor CLI's login.
+        return f"hermes {profile_cli_selector()}model"
     return f"hermes {profile_cli_selector()}auth add {slug} --type oauth"
+
+
+def _login_owned_by_external_cli(slug: str) -> bool:
+    from hermes_cli.auth_plugin_providers import plugin_auth_handler, plugin_profile
+
+    return getattr(plugin_profile(slug), "auth_type", "") == "external_process" and plugin_auth_handler(slug) is None
 
 
 def relogin_command_hint(provider: Any) -> str:
@@ -460,7 +510,7 @@ def relogin_command_hint(provider: Any) -> str:
         return f"hermes {profile_cli_selector()}auth add <provider>"
     from agent.error_surface import auth_kind
 
-    if auth_kind(slug) == "oauth":
+    if _login_owned_by_external_cli(slug) or auth_kind(slug) == "oauth":
         return oauth_relogin_command(slug)
     return f"hermes {profile_cli_selector()}auth add {slug}"
 
@@ -470,10 +520,14 @@ def nonretryable_copy(
 ) -> str:
     """Chat copy for a terminal non-retryable rejection (auth, model missing, TLS, generic 4xx)."""
     label = provider_label_for(provider)
+    cause = ""
     if getattr(classified, "is_auth", False):
         from agent.error_surface import auth_kind
 
         template = _AUTH_COPY[auth_kind(str(provider or ""))]
+        # A credential failure names its cause (missing / invalid / pool-row), so the board can
+        # tell a corrected cause from a wall no retry heals.
+        cause = str(getattr(classified, "failure_cause", "") or "")
     else:
         template = _NONRETRYABLE_COPY.get(classified.reason.value, _NONRETRYABLE_DEFAULT_COPY)
     prefix_hint = (
@@ -483,6 +537,8 @@ def nonretryable_copy(
     )
     body = template.format(label=label, model=model, home=display_hermes_home(), prefix_hint=prefix_hint,
                            relogin=oauth_relogin_command(provider))
+    if cause and (cause_copy := _AUTH_CAUSE_COPY.get(cause)):
+        body = cause_copy.format(label=label, home=display_hermes_home())
     return f"{body}\n\nProvider said: {summary}"
 
 
