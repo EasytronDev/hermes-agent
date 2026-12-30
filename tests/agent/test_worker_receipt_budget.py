@@ -108,7 +108,7 @@ def _hold_write_lock(db_path, hold_s, started):
     try:
         conn.execute('BEGIN IMMEDIATE')
         started.set()
-        time.sleep(hold_s)
+        time.sleep(hold_s)  # health: allow HX013 -- the hold IS the behaviour: a foreign writer keeps the write lock
         conn.execute('COMMIT')
     finally:
         conn.close()
