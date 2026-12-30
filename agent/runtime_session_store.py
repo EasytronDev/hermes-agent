@@ -47,24 +47,33 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
-# The owner's ceiling for ONE ``worker.persist`` write: it keeps retrying a contended
-# write for ``SessionDB._TRANSCRIPT_WRITE_PATIENCE_S`` (60 s) before it gives up
-# (``hermes_state_runtime.apply_worker_receipt`` -> ``SessionDB._execute_write``).
-# A worker whose receipt budget is SHORTER abandons a write the owner WOULD have
-# completed: the turn dies with ``worker_receipt_timeout`` (exit 1) while the owner's
-# write lands anyway. The budget must therefore outlast that patience, plus the owner's
-# own work around the write: the request hop before it starts, the best-effort WAL
-# checkpoint and the bounded FTS merge it runs AFTER the commit and BEFORE it replies,
-# and the reply hop back. Measured on a 1 GB store: the checkpoint is 0.34 s and the
-# bounded FTS merge 3.2 s (the largest term), so the margin is 4x the measured tail.
+# The worker's receipt budget vs. the owner's write patience, per method.
 #
-# Every OTHER owner call (``worker.register``, ``worker.adopt``) rides the generic write
-# patience (20 s), so its backstop is unchanged.
+# The worker does NOT write the state.db: it asks the owner to, over RPC, and waits
+# for the receipt. The owner keeps retrying that SAME write for its own patience
+# (``SessionDB._WRITE_PATIENCE_S`` / ``SessionDB._TRANSCRIPT_WRITE_PATIENCE_S``) before
+# it gives up, so a worker whose budget is SHORTER -- or merely EQUAL -- abandons a
+# write the owner WOULD have completed: the turn dies with ``worker_receipt_timeout``
+# (exit 1) while the owner's write lands anyway. The budget is the BOTA, not the cause.
 #
-# tests/agent/test_worker_receipt_budget.py pins this against the owner's live
-# constants, so the two cannot drift.
-_RECEIPT_BUDGET_S = 75.0
-_RECEIPT_BUDGET_DEFAULT_S = 20.0
+# These two mirror the owner's class attributes; tests/agent/test_worker_receipt_budget.py
+# asserts them EQUAL to the owner's live constants, so the two cannot drift.
+_OWNER_TRANSCRIPT_WRITE_PATIENCE_S = 60.0
+_OWNER_GENERIC_WRITE_PATIENCE_S = 20.0
+# The owner's own work AROUND the write, which the worker also has to wait for: the
+# request hop before the write starts, the write landing AFTER the owner's own deadline
+# (its last BEGIN IMMEDIATE blocks a full 1 s in the writer's busy handler: measured
+# +0.79 s past the deadline), the best-effort WAL checkpoint and the bounded FTS merge
+# it runs AFTER the commit and BEFORE it replies (measured 3.6 s on a 1 GB store:
+# checkpoint 0.34 s + FTS merge 3.2 s), and the reply hop back. 15 s is ~3x that tail.
+_RECEIPT_MARGIN_S = 15.0
+# ``worker.persist`` lands in the owner's TRANSCRIPT write (60 s patience).
+_RECEIPT_BUDGET_S = _OWNER_TRANSCRIPT_WRITE_PATIENCE_S + _RECEIPT_MARGIN_S
+# ``worker.register`` and ``worker.adopt`` land in the owner's GENERIC write (20 s
+# patience) -- ``worker.adopt`` runs on every worker startup. Equal to that patience is
+# NOT enough: the owner can land its write after its own deadline, and the tail it runs
+# before replying pushes the receipt past the worker's budget.
+_RECEIPT_BUDGET_DEFAULT_S = _OWNER_GENERIC_WRITE_PATIENCE_S + _RECEIPT_MARGIN_S
 
 
 def _caller_summary(limit=8):
