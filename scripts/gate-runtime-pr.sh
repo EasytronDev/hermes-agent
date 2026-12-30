@@ -165,12 +165,20 @@ git fetch --quiet fork "$PR_BASE" 2>/dev/null || true
 # against the authority and not against a second guess.
 BASE_SHA="$(git rev-parse --verify "${BASE_REF}^{commit}" 2>/dev/null || true)"
 [ -n "$BASE_SHA" ] || fail "the base ref ${BASE_REF} does not resolve to a commit"
-git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null \
-  || fail "the PR's base ${PR_BASE:0:12} is not in this clone and could not be fetched"
-if ! git merge-base --is-ancestor "$PR_BASE" "$BASE_SHA" 2>/dev/null; then
-  fail "the base ${BASE_REF} (${BASE_SHA:0:12}) is stale or divergent: the PR's base is ${PR_BASE:0:12}. A stale base changes the verdict in silence — fetch the base and retry."
-fi
 log "base: ${BASE_REF} @ ${BASE_SHA:0:12} (the PR's base is ${PR_BASE:0:12})"
+# The guard covers the REMOTE-TRACKING base — the one that goes stale in
+# silence, with nobody noticing. A base the operator chose explicitly (a sha,
+# another remote) is immutable and is measured as it is: the `--base` escape
+# hatch must not be turned into a refusal.
+case "$BASE_REF" in
+  fork/*)
+    git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null \
+      || fail "the PR's base ${PR_BASE:0:12} is not in this clone and could not be fetched"
+    if ! git merge-base --is-ancestor "$PR_BASE" "$BASE_SHA" 2>/dev/null; then
+      fail "the base ${BASE_REF} (${BASE_SHA:0:12}) is stale or divergent: the PR's base is ${PR_BASE:0:12}. A stale base changes the verdict in silence — fetch the base and retry."
+    fi
+    ;;
+esac
 
 # The merge itself. `git merge-tree --write-tree` PRINTS A TREE even when the
 # merge CONFLICTS — that tree holds the conflict markers, not a clean merge —
