@@ -21,6 +21,7 @@
 #        scan        -> the supply-chain critical-pattern scanner
 #        frontend    -> npm test / typecheck (only when the diff touches TS)
 #        rust        -> cargo test (only when the diff touches a crate)
+#        site        -> the docs site (only when the diff touches the docs)
 #      every lane that cannot run on this host is reported as SKIPPED with
 #      its reason — a skipped lane is never counted as a pass;
 #   5. publishes the verdict as a commit status (context `gate-local`) and
@@ -35,6 +36,10 @@
 #     /opt/hermes on sys.path[0], which would make the suite import the
 #     INSTALLED runtime instead of the tree under test and report a green
 #     that measures nothing.
+#   * the HERMES_KANBAN_* pins are cleared: they point at the LIVE board,
+#     and a test that reads them writes into it. GitHub Actions carries
+#     none of them, so inheriting them makes this gate LESS faithful to
+#     the CI than a clean environment would be.
 #
 # USAGE
 #   scripts/gate-runtime-pr.sh <PR_NUMBER> [--no-status] [--base <ref>]
@@ -134,11 +139,53 @@ log "changed files: $(printf '%s\n' "$CHANGED_FILES" | grep -c .)"
 
 # ── 2. build the MERGED TREE and materialise it ──────────────────────────────
 cd "$CLONE" || fail "clone not found: $CLONE"
-git fetch --quiet fork "$PR_HEAD" 2>/dev/null || true
 
-MERGE_OUT="$(git merge-tree --write-tree --messages "$BASE_REF" "$PR_HEAD" 2>&1)" || true
-MERGE_RC=$?
+# The BASE is refreshed together with the head. The merged tree is computed
+# against the BASE, and `BASE_REF` is a REMOTE-TRACKING ref: fetching only
+# the head leaves it where it was, so a clone whose `fork/main` is behind
+# merges the PR against a base that is no longer the PR's base — and the
+# verdict changes in silence.
+case "$BASE_REF" in
+  fork/*)
+    BASE_BRANCH="${BASE_REF#fork/}"
+    if git fetch --quiet fork "+refs/heads/${BASE_BRANCH}:refs/remotes/fork/${BASE_BRANCH}" 2>/dev/null; then
+      log "base: refreshed ${BASE_REF} from the fork"
+    else
+      log "WARNING: could not refresh ${BASE_REF} from the fork (the local ref is used as it is)"
+    fi
+    ;;
+esac
+git fetch --quiet fork "$PR_HEAD" 2>/dev/null || true
+git fetch --quiet fork "$PR_BASE" 2>/dev/null || true
+
+# The base the merge is computed against must be the PR's base, or newer. A
+# base that is STALE (or divergent) changes the verdict in silence, so it is
+# a hard failure and never a warning. The PR's own base sha comes from the
+# API (the same value the scanner lane already reads), so the comparison is
+# against the authority and not against a second guess.
+BASE_SHA="$(git rev-parse --verify "${BASE_REF}^{commit}" 2>/dev/null || true)"
+[ -n "$BASE_SHA" ] || fail "the base ref ${BASE_REF} does not resolve to a commit"
+git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null \
+  || fail "the PR's base ${PR_BASE:0:12} is not in this clone and could not be fetched"
+if ! git merge-base --is-ancestor "$PR_BASE" "$BASE_SHA" 2>/dev/null; then
+  fail "the base ${BASE_REF} (${BASE_SHA:0:12}) is stale or divergent: the PR's base is ${PR_BASE:0:12}. A stale base changes the verdict in silence — fetch the base and retry."
+fi
+log "base: ${BASE_REF} @ ${BASE_SHA:0:12} (the PR's base is ${PR_BASE:0:12})"
+
+# The merge itself. `git merge-tree --write-tree` PRINTS A TREE even when the
+# merge CONFLICTS — that tree holds the conflict markers, not a clean merge —
+# so the FIRST LINE IS NOT THE VERDICT: the EXIT CODE is (rc=0 clean, rc=1 a
+# conflict, rc>1 an error). Reading the shape of the first token instead of
+# the rc is how a PR that GitHub reports as `mergeable=false` read as
+# "merge-tree: clean".
+MERGE_OUT=""
+MERGE_RC=0
+MERGE_OUT="$(git merge-tree --write-tree --messages "$BASE_REF" "$PR_HEAD" 2>&1)" || MERGE_RC=$?
 MERGED_TREE="$(printf '%s\n' "$MERGE_OUT" | head -1)"
+if [ "$MERGE_RC" -ne 0 ]; then
+  fail "merge-tree reports a CONFLICT between ${BASE_REF} (${BASE_SHA:0:12}) and ${PR_HEAD:0:12} (rc=${MERGE_RC}) — the merge is NOT clean:
+${MERGE_OUT}"
+fi
 if ! printf '%s' "$MERGED_TREE" | grep -Eq '^[0-9a-f]{40}$'; then
   fail "merge-tree did not produce a tree for ${BASE_REF} + ${PR_HEAD}:
 ${MERGE_OUT}"
@@ -238,11 +285,28 @@ record() { # record <status> <lane> <detail>
   printf '[gate] %-8s %s — %s\n' "$st" "$lane" "$detail"
 }
 
+# The vars every lane runs WITHOUT.
+#
+# PYTHONPATH: the live runtime's launcher puts /opt/hermes on sys.path[0],
+# which would make the suite import the INSTALLED runtime instead of the tree
+# under test.
+# HERMES_KANBAN_*: the pins of the LIVE board (HERMES_KANBAN_DB -> the board
+# this very run lives in). A test or a tool that reads them writes into the
+# LIVE board — the incident of 2026-11-10, a board of 694 tasks for 1 — and
+# GitHub Actions carries none of them, so inheriting them makes this local
+# gate LESS faithful to the CI than a clean environment would be. The list is
+# read from the environment itself, so a var added later is dropped too.
+GATE_UNSET=(-u PYTHONPATH -u HERMES_PYTHONPATH)
+while IFS= read -r _unset_name; do
+  case "$_unset_name" in
+    HERMES_KANBAN_*) GATE_UNSET+=(-u "$_unset_name") ;;
+  esac
+done < <(compgen -v)
+
 # The environment every lane runs in: PYTHONPATH is CLEARED so the suite
 # imports the tree under test and never the installed runtime.
 gate_env() {
-  env -u PYTHONPATH \
-      -u HERMES_PYTHONPATH \
+  env "${GATE_UNSET[@]}" \
       HOME="${GATE_HOME:-/opt/data/profiles/devops/home}" \
       TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 PYTHONUTF8=1 \
       "$@"
@@ -291,7 +355,9 @@ $hit"
     # interpreter it points at has pytest, which is exactly our isolated venv.
     run_python_lane() { # run_python_lane <worktree> <file-list> <log>
       local wtd="$1" files="$2" out="$3"
-      ( cd "$wtd" && env -u PYTHONPATH \
+      # The same vars the other lanes drop: the suite must not import the
+      # installed runtime, and it must not write into the LIVE board.
+      ( cd "$wtd" && env "${GATE_UNSET[@]}" \
           HERMES_PYTHON="$VENV/bin/python3" \
           HERMES_TEST_WORKERS="${GATE_WORKERS:-16}" \
           bash scripts/run_tests.sh $files ) >"$out" 2>&1
@@ -436,44 +502,91 @@ $hit"
   # both sides is pre-existing; a finding only on the head side is the PR's.
   LINT_LOG="$LOG_DIR/pr${PR}-lint.log"
   BASE_LINT_LOG="$LOG_DIR/pr${PR}-lint-base.log"
-  # The findings of the `ruff` lane, keyed by CONTENT and not by LINE
-  # NUMBER.
+  # The findings of EVERY check, keyed by CONTENT and not by LINE NUMBER.
   #
-  # A finding that MOVES because the PR added lines above it is the SAME
-  # finding: keying the differential by `file:line:column` reports it as new
-  # (MEASURED: a PR that added 55 lines above an existing RUF100 turned it
-  # into a "new finding" and the lane went red). The key is the RULE, the
-  # MESSAGE and the CODE LINE the finding points at — the three things that
-  # identify the finding independently of where it lives in the file.
-  lint_findings() { # lint_findings <log> -> one content key per finding
-    local log="$1" sect=0
-    # A `scripts/check` report carries its findings inside a `=== ruff ... ===`
+  # A `scripts/check` report prints a section per check that FAILED (plus one
+  # for `health`, which always reports its advisories):
+  #     === <name> (ok|failed) ===
+  # Only the `ruff` section was parsed before, so the other fourteen checks
+  # were INVISIBLE to the differential: a guard that fails only on the head
+  # side (the `no-tmp` mutation, MEASURED) read as "0 new findings" — a
+  # FALSE GREEN, the exact class this gate exists to catch.
+  #
+  # Two kinds of key come out of this:
+  #     FAILED<TAB><check>   the checks that failed in this log
+  #     <check><TAB><key>    one content key per finding
+  # A finding's identity is the CHECK, the FILE and the MESSAGE: a LINE
+  # NUMBER is not part of it (a finding that MOVES because the PR added
+  # lines above it is the SAME finding), and neither is the absolute path
+  # of the tree it was found in (the two sides are two different trees).
+  #
+  # Only a FAILED section carries findings. An `(ok)` section is the report
+  # of a check that PASSED — the `health` advisories — and its content is
+  # not a finding of this PR.
+  lint_findings() { # lint_findings <log> <tree-root> -> one content key per finding
+    local log="$1" root="$2" sect=0
+    # A `scripts/check` report carries its findings inside a `=== ... ===`
     # section; a bare `ruff check` report carries them nowhere else. Which one
-    # this is decides whether the log is parsed whole or only that section.
+    # this is decides whether the log is parsed whole or by section.
     if grep -aqE '^=== ' "$log" 2>/dev/null; then sect=1; fi
-    tr -d '\000' <"$log" 2>/dev/null | awk -v sect="$sect" '
+    tr -d '\000' <"$log" 2>/dev/null | awk -v sect="$sect" -v root="$root" '
       function flush() {
-        if (rule != "") print rule "\t" msg "\t" code
+        if (rule != "") print "ruff\t" rule "\t" msg "\t" code
         rule = ""; msg = ""; code = ""; want = ""
       }
-      /^=== ruff / { inruff = 1; next }
-      /^=== / { inruff = 0; flush(); next }
-      sect == 1 && inruff == 0 { next }
-      /^[A-Z][A-Z0-9]*[0-9]+ (\[(\*|unsafe)\])? / {
+      function generic() {
+        # One finding line of a non-ruff check -> one content key.
+        line = $0
+        sub(/^[[:space:]]+/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        if (line == "") return
+        if (line ~ /^(scripts\/check: [0-9]+ checks|advisory|warning|WARNING)/) return
+        # the two sides are two different trees: the root is not a finding
+        if (root != "") {
+          p = index(line, root)
+          while (p > 0) {
+            line = substr(line, 1, p - 1) "<tree>" substr(line, p + length(root))
+            p = index(line, root)
+          }
+        }
+        # a line number is not part of the identity of a finding
+        gsub(/:[0-9]+/, "", line)
+        gsub(/[[:space:]]+/, " ", line)
+        # a finding line starts with a file-like token; the footers of the
+        # guards (prose, and a count of what was flagged) do not
+        tok = line
+        sub(/[[:space:]:].*$/, "", tok)
+        if (tok !~ /[.\/]/) return
+        if (tok ~ /^[0-9.]+$/) return
+        print check "\t" line
+      }
+      BEGIN { if (sect == 0) { inruff = 1; parsing = 1 } }
+      /^=== / {
+        # a section header: `=== <name> (ok|failed) ===`
+        check = $2
+        label = $3
+        gsub(/[()]/, "", label)
+        parsing = (label == "failed")
+        if (parsing) print "FAILED\t" check
+        inruff = (check == "ruff" && parsing)
+        flush()
+        next
+      }
+      inruff == 1 && /^[A-Z][A-Z0-9]*[0-9]+ (\[(\*|unsafe)\])? / {
         flush()
         rule = $1
         msg = $0
         sub(/^[A-Z][A-Z0-9]*[0-9]+ (\[(\*|unsafe)\])? /, "", msg)
         next
       }
-      /^ *--> [^:]+:[0-9]+:[0-9]+$/ {
+      inruff == 1 && /^ *--> [^:]+:[0-9]+:[0-9]+$/ {
         loc = $0
         sub(/^ *--> /, "", loc)
         n = split(loc, a, ":")
         want = a[n - 1]
         next
       }
-      /^ *[0-9]+ [|] / {
+      inruff == 1 && /^ *[0-9]+ [|] / {
         num = $1
         c = $0
         sub(/^ *[0-9]+ [|] /, "", c)
@@ -481,6 +594,8 @@ $hit"
         if (want != "" && num == want && code == "") code = c
         next
       }
+      inruff == 1 { next }
+      sect == 1 && parsing == 1 { generic(); next }
       END { flush() }
     ' | sort -u
   }
@@ -497,9 +612,20 @@ $hit"
         >"$BASE_LINT_LOG" 2>&1 || true
       git worktree remove --force "$BASE_WT" 2>/dev/null || true
     fi
-    HEAD_F="$(lint_findings "$LINT_LOG")"
-    BASE_F="$(lint_findings "$BASE_LINT_LOG")"
-    NEW_F="$(comm -23 <(printf '%s\n' "$HEAD_F") <(printf '%s\n' "$BASE_F") | grep -c . || true)"
+    HEAD_F="$(lint_findings "$LINT_LOG" "$WT")"
+    BASE_F="$(lint_findings "$BASE_LINT_LOG" "$BASE_WT")"
+    # The checks that FAILED on each side, and the findings of the failed
+    # sections — the two halves of the differential.
+    HEAD_FAILED="$(printf '%s\n' "$HEAD_F" | grep '^FAILED' | cut -f2 | grep . | sort -u)"
+    BASE_FAILED="$(printf '%s\n' "$BASE_F" | grep '^FAILED' | cut -f2 | grep . | sort -u)"
+    HEAD_KEYS="$(printf '%s\n' "$HEAD_F" | grep -v '^FAILED' | grep . | sort -u)"
+    BASE_KEYS="$(printf '%s\n' "$BASE_F" | grep -v '^FAILED' | grep . | sort -u)"
+    # A check that fails on the head side and NOT on the base side is this
+    # PR's regression, whatever the check's own report format is.
+    NEW_CHECKS="$(comm -23 <(printf '%s\n' "$HEAD_FAILED") <(printf '%s\n' "$BASE_FAILED") | grep -c . || true)"
+    # A finding that is on the head side and not on the base side is this
+    # PR's regression. A finding on BOTH sides is pre-existing.
+    NEW_F="$(comm -23 <(printf '%s\n' "$HEAD_KEYS") <(printf '%s\n' "$BASE_KEYS") | grep -c . || true)"
     if ! grep -aqE '^scripts/check: [0-9]+ checks' "$LINT_LOG" 2>/dev/null; then
       # The head side did not complete: it was NOT measured, so no finding
       # can be called new. A green over an unmeasured lane is a false green.
@@ -511,14 +637,15 @@ $hit"
       # tooling — a FALSE red.
       record fail "python/lint" "the base side could not be measured (scripts/check did not complete on the base) — see $BASE_LINT_LOG"
       tail -20 "$BASE_LINT_LOG" | sed 's/^/[gate]   | /'
-    elif [ -z "$BASE_F" ] && [ -n "$HEAD_F" ]; then
-      record fail "python/lint" "scripts/check: ${NEW_F} finding(s) not present on the base — see $LINT_LOG"
-      tail -20 "$LINT_LOG" | sed 's/^/[gate]   | /'
-    elif [ "${NEW_F:-0}" -eq 0 ]; then
-      record pass "python/lint" "scripts/check red on BOTH base and head (pre-existing, 0 new findings)"
+    elif [ "${NEW_CHECKS:-0}" -gt 0 ] || [ "${NEW_F:-0}" -gt 0 ]; then
+      # Red on the head side and NOT (only) on the base side: this PR's
+      # regression. The detail names BOTH the checks and the findings, so a
+      # new lint regression can never read as "pre-existing".
+      record fail "python/lint" "scripts/check: ${NEW_F} new finding(s); ${NEW_CHECKS} check(s) fail on the head and not on the base — see $LINT_LOG"
+      comm -23 <(printf '%s\n' "$HEAD_FAILED") <(printf '%s\n' "$BASE_FAILED") | sed 's/^/[gate]   CHECK /'
+      comm -23 <(printf '%s\n' "$HEAD_KEYS") <(printf '%s\n' "$BASE_KEYS") | sed 's/^/[gate]   NEW /'
     else
-      record fail "python/lint" "scripts/check: ${NEW_F} new finding(s) — see $LINT_LOG"
-      comm -23 <(printf '%s\n' "$HEAD_F") <(printf '%s\n' "$BASE_F") | sed 's/^/[gate]   NEW /'
+      record pass "python/lint" "scripts/check red on BOTH base and head (pre-existing, 0 new findings)"
     fi
   else
     record pass "python/lint" "scripts/check green"
@@ -585,6 +712,29 @@ if lane_true rust; then
 else
   record skip "rust" "lane not selected by the classifier"
 fi
+
+# ── lane: site (the docs site) ──────────────────────────────────────────────
+if lane_true site; then
+  # The CI job (`docs-site`) installs the website's npm toolchain and builds
+  # Docusaurus. Neither the toolchain nor the build is on this host, and a
+  # half-built site would measure something CI never measures — so the lane
+  # is reported as SKIPPED, with its reason, and is never counted as a pass.
+  record skip "site" "the docs-site job needs the website's npm toolchain and the Docusaurus build (not installed on this host)"
+else
+  record skip "site" "lane not selected by the classifier"
+fi
+
+# Every lane the classifier selected must be ACCOUNTED FOR. A lane that is
+# selected and never recorded disappears from the summary, and the reader
+# cannot tell "not applicable" from "not implemented here" — the `site` lane
+# read as if the PR touched no docs at all. Every lane this gate does not
+# implement is therefore reported as SKIPPED, with its reason.
+for _lane in $(printf '%s\n' "$LANES" | grep '=true' | cut -d= -f1 | sort -u); do
+  case "$_lane" in
+    python|scan|frontend|rust|site) continue ;;
+  esac
+  record skip "$_lane" "the lane is selected by the classifier but this local gate does not implement it (the CI job for it is not reproduced here)"
+done
 
 # ── 6. the verdict ───────────────────────────────────────────────────────────
 TOTAL_CHECKS=$((CHECKS_PASSED+CHECKS_FAILED))
