@@ -281,24 +281,87 @@ $hit"
           HERMES_TEST_WORKERS="${GATE_WORKERS:-16}" \
           bash scripts/run_tests.sh $files ) >"$out" 2>&1
     }
+    # The SET of FILES that failed, as the runner itself reports it.
+    #
+    # The verdict must never come from a count of failed ASSERTIONS: a test
+    # file that dies in the IMPORT produces ZERO failed assertions and is
+    # still a failed file (MEASURED: 81 of the 89 files of a PR died in the
+    # import and the lane still reported a green).
+    #
+    # The runner reports a failing file in four places, and the union of the
+    # four IS the set:
+    #   * the `--- <file> ---` block of its "Failure output" section;
+    #   * its own `Failed: <file>` banner;
+    #   * the "N files where no tests ran" list;
+    #   * pytest's short summary (`FAILED <file>::<test>`).
+    #
+    # Every read is binary-safe: the log of a real run holds tens of
+    # thousands of NUL bytes (a subprocess wrote binary output) and `grep`
+    # treats such a file as binary and prints NOTHING at all.
+    py_failed_files() { # py_failed_files <log> -> one failing FILE per line
+      tr -d '\000' <"$1" 2>/dev/null | awk '
+        /^--- [^ ]+\.py ---$/ { print $2; next }
+        /^FAILED [^ ]+\.py::/ { p = $2; sub(/::.*$/, "", p); print p; next }
+        /^=== [0-9]+ files where no tests ran/ { mode = "list"; next }
+        /^=== .*FLAKY files/ { mode = "list"; next }
+        /^=== / { mode = "" }
+        mode == "list" {
+          if ($0 ~ /^  [^ ]+\.py$/) { print substr($0, 3); next }
+          if ($0 ~ /^[[:space:]]*$/) next
+          mode = ""
+        }
+        {
+          if (match($0, /Failed: [^ ]+\.py /)) {
+            p = substr($0, RSTART + 8); sub(/ .*$/, "", p); print p
+          }
+        }
+      ' | sort -u
+    }
 
     run_python_lane "$WT" "$PY_SELECTION" "$PY_LOG" || true
-    PY_SUMMARY="$(grep -E '^=== Summary' "$PY_LOG" 2>/dev/null | tail -1)"
+    # The runner's log can contain tens of thousands of NUL bytes (a
+    # subprocess wrote binary output), and `grep` treats such a file as
+    # binary: it prints NOTHING on stdout. Every read of the log is
+    # therefore binary-safe (`grep -a`, or the NULs stripped first) —
+    # MEASURED: without it the summary AND the failing set came back EMPTY,
+    # the differential compared an empty set with an empty set, and the lane
+    # printed a PASS over 120 files that never ran.
+    PY_SUMMARY="$(grep -aE '^=== Summary' "$PY_LOG" 2>/dev/null | tail -1)"
     PY_PASSED="$(printf '%s' "$PY_SUMMARY" | sed -n 's/.*[^0-9]\([0-9]\+\) tests passed.*/\1/p')"
-    PY_FAILED="$(printf '%s' "$PY_SUMMARY" | sed -n 's/.*[, ]\([0-9]\+\) failed.*/\1/p')"
-    PY_FAILED="${PY_FAILED:-0}"
     PY_PASSED="${PY_PASSED:-0}"
+    # The runner's OWN count of failed FILES ("FAILED: 120 of 270 files").
+    # It is NOT the verdict — the verdict is the SET below — but it is the
+    # cross-check of that set: a set smaller than this count means the
+    # parser missed failures, and that is a RED, never a green.
+    PY_FAILED_FILES="$(grep -aE '^=== Summary' "$PY_LOG" 2>/dev/null \
+      | sed -n 's/.*FAILED: \([0-9]\+\) of \([0-9]\+\) files.*/\1/p' | tail -1)"
+    PY_FAILED_FILES="${PY_FAILED_FILES:-0}"
     log "python lane (canonical runner): ${PY_SUMMARY:-no summary}"
 
-    if [ "${PY_FAILED}" -eq 0 ] && [ "${PY_PASSED}" -gt 0 ]; then
-      record pass "python/tests" "${N_PY} file(s), ${PY_PASSED} test(s) passed, 0 failed"
+    # The SET of failing FILES — the runner's own report, never a count of
+    # failed assertions.
+    PY_HEAD_FAILS="$(py_failed_files "$PY_LOG")"
+    N_HEAD_FAIL="$(printf '%s\n' "$PY_HEAD_FAILS" | grep -c . || true)"
+
+    if [ -z "$PY_SUMMARY" ]; then
+      # The lane could not be measured: there is no summary to read. A gate
+      # that cannot measure must not report a green.
+      record fail "python/tests" "the runner produced no summary — the lane could not be measured — see $PY_LOG"
+      tail -25 "$PY_LOG" | sed 's/^/[gate]   | /'
+    elif [ "${N_HEAD_FAIL}" -lt "${PY_FAILED_FILES}" ]; then
+      # The runner says N files failed and the parsed set is smaller: the
+      # parser lost failures. That is a red, not a green.
+      record fail "python/tests" "the failing-file set (${N_HEAD_FAIL}) is smaller than the runner's own count of failed files (${PY_FAILED_FILES}) — the parser missed failures — see $PY_LOG"
+      tail -25 "$PY_LOG" | sed 's/^/[gate]   | /'
+    elif [ "${N_HEAD_FAIL}" -eq 0 ]; then
+      record pass "python/tests" "${N_PY} file(s), ${PY_PASSED} test(s) passed, 0 file(s) failed"
     else
       # Red on the head side. Is it red on the base side too?
       #
       # The verdict is DIFFERENTIAL, never a raw count: a failure that also
       # fails on the base is PRE-EXISTING (a property of the base tree or of
       # this host), not of the diff under review. The comparison is by the SET
-      # of failing test IDS, never by the count, and the base side runs the
+      # of failing FILES, never by the count, and the base side runs the
       # SAME files with the SAME interpreter and the SAME isolated venv — the
       # only difference is the tree.
       #
@@ -308,9 +371,12 @@ $hit"
           [ -n "$f" ] || continue
           if [ -f "$BASE_REF_DIR/$f" ]; then printf '%s\n' "$f"; fi
         done)"
-      PY_HEAD_FAILS="$(grep -E '^FAILED ' "$PY_LOG" 2>/dev/null | sed 's/^FAILED //' | sed 's/ - .*$//' | sort -u || true)"
-      N_HEAD_FAIL="$(printf '%s\n' "$PY_HEAD_FAILS" | grep -c . || true)"
-
+      # The test files the PR ADDED (they are not on the base, so the base
+      # side never ran them): a failure in one of them is this PR's own.
+      PY_OWN_FILES="$(printf '%s\n' "$PY_TEST_FILES" | while read -r f; do
+          [ -n "$f" ] || continue
+          if [ ! -f "$BASE_REF_DIR/$f" ]; then printf '%s\n' "$f"; fi
+        done)"
       BASE_WT="$WT_ROOT/gate-pr${PR}-base"
       if [ -d "$BASE_WT" ]; then
         git worktree remove --force "$BASE_WT" 2>/dev/null || true
@@ -320,22 +386,25 @@ $hit"
       if [ -d "$BASE_WT" ] && [ -n "$PY_BASE_SELECTION" ]; then
         run_python_lane "$BASE_WT" "$PY_BASE_SELECTION" "$PY_BASE_LOG" || true
         git worktree remove --force "$BASE_WT" 2>/dev/null || true
-        PY_BASE_FAILS="$(grep -E '^FAILED ' "$PY_BASE_LOG" 2>/dev/null | sed 's/^FAILED //' | sed 's/ - .*$//' | sort -u || true)"
+        PY_BASE_FAILS="$(py_failed_files "$PY_BASE_LOG")"
         # REGRESSIONS = fail on the head side AND NOT on the base side.
         PY_REGRESSIONS="$(comm -23 <(printf '%s\n' "$PY_HEAD_FAILS") <(printf '%s\n' "$PY_BASE_FAILS") | grep -c . || true)"
-        # The PR's OWN test files exist only on the head side: a failure in one
-        # of them is this PR's own regression.
-        PY_OWN_FAILS="$(printf '%s\n' "$PY_HEAD_FAILS" | grep -F -x -f <(printf '%s\n' "$PY_TEST_FILES") | grep -c . || true)"
-        TOTAL_REG=$(( ${PY_REGRESSIONS:-0} + ${PY_OWN_FAILS:-0} ))
+        # The PR's OWN test files (the ones it added): a failure in one of
+        # them is this PR's own regression.
+        PY_OWN_FAILS="$(printf '%s\n' "$PY_HEAD_FAILS" | grep -F -x -f <(printf '%s\n' "$PY_OWN_FILES") | grep -c . || true)"
+        # The union, so a file that is both a regression and one of the PR's
+        # own test files is counted once.
+        PY_NEW_FAILS="$(comm -23 <(printf '%s\n' "$PY_HEAD_FAILS") <(printf '%s\n' "$PY_BASE_FAILS") \
+          | cat - <(printf '%s\n' "$PY_HEAD_FAILS" | grep -F -x -f <(printf '%s\n' "$PY_OWN_FILES")) | sort -u)"
+        TOTAL_REG="$(printf '%s\n' "$PY_NEW_FAILS" | grep -c . || true)"
         if [ "${TOTAL_REG}" -eq 0 ]; then
-          record pass "python/tests" "${N_PY} file(s): ${N_HEAD_FAIL} failure(s), ALL pre-existing on the base (0 regressions)"
+          record pass "python/tests" "${N_PY} file(s): ${N_HEAD_FAIL} failing file(s), ALL pre-existing on the base (0 regressions)"
         else
           record fail "python/tests" "${N_PY} file(s): ${TOTAL_REG} regression(s) (${PY_REGRESSIONS} new + ${PY_OWN_FAILS} in the PR's own tests) — see $PY_LOG"
-          comm -23 <(printf '%s\n' "$PY_HEAD_FAILS") <(printf '%s\n' "$PY_BASE_FAILS") | sed 's/^/[gate]   NEW  /'
-          printf '%s\n' "$PY_HEAD_FAILS" | grep -F -x -f <(printf '%s\n' "$PY_TEST_FILES") | sed 's/^/[gate]   OWN  /'
+          printf '%s\n' "$PY_NEW_FAILS" | sed 's/^/[gate]   NEW  /'
         fi
       else
-        record fail "python/tests" "${N_PY} file(s): ${N_HEAD_FAIL} failure(s) and the base side could not be measured — see $PY_LOG"
+        record fail "python/tests" "${N_PY} file(s): ${N_HEAD_FAIL} failing file(s) and the base side could not be measured — see $PY_LOG"
         tail -25 "$PY_LOG" | sed 's/^/[gate]   | /'
       fi
     fi
