@@ -53,15 +53,28 @@ TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 # Cooldown after a rate-limited (quota-wall) requeue before re-spawning. Without
 # it the task would re-spawn on the very next tick and bounce off the same quota
 # wall, burning a worker slot every tick for hours. Overridable via
-# ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``. The per-card jitter that keeps
+# ``kanban.rate_limit_cooldown_seconds`` in config.yaml or the
+# ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS`` env var. The per-card jitter that keeps
 # the cards that hit the wall together from coming back together lives in
 # ``kanban_db_dispatch_cooldown``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
+# Ceiling for the exponential backoff applied to CONSECUTIVE rate-limited runs
+# of the same card (base x 2^(streak-1), capped here). A provider that states no
+# reset window (MiniMax's "Token Plan usage limit reached" carries no
+# ``reset_at`` / ``resets_in`` / ``retry_after``) leaves the fixed cooldown as
+# the only spacing, and a flat cooldown probes a multi-hour quota wall every
+# 5 minutes for the whole wall. The backoff keeps the first probe prompt and
+# stretches the spacing as the wall proves persistent. 0 disables it (every
+# retry waits the base cooldown). Overridable via
+# ``kanban.rate_limit_backoff_cap_seconds``.
+DEFAULT_RATE_LIMIT_BACKOFF_CAP_SECONDS = 3600  # 1 hour
+
 # ---------------------------------------------------------------------------
 # The respawn guard (and the rate-limit cooldown it schedules against) lives
 # in ``kanban_db_dispatch_cooldown`` — it is re-exported at the bottom of this
-# module so ``kanban_db`` and the callers keep their import path.
+# module so ``kanban_db`` and the callers keep their import path. The backoff
+# that stretches that cooldown lives there too.
 # ---------------------------------------------------------------------------
 
 @dataclass

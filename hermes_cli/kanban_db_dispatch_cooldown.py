@@ -166,6 +166,85 @@ def respawn_deadline(run_row: Optional[sqlite3.Row], ended_at: Optional[int], ba
     return int(ended_at) + int(base_delay) + offset
 
 
+def _consecutive_rate_limited_runs(
+    conn: sqlite3.Connection, task_id: str, *, limit: int = 32,
+) -> int:
+    """How many of the task's most recent finished runs were ``rate_limited``.
+
+    Counts back from the newest finished run and stops at the first run with a
+    different outcome (a crash or a completion supersedes the quota streak, so
+    the next rate-limit starts a fresh backoff).
+
+    ``limit`` bounds how many rows this scan EXAMINES — the streak stops at the
+    first different outcome anyway, so it never walks the whole window. It does
+    NOT bound the query's cost: the rows are ordered by ``ended_at`` while
+    ``idx_runs_task`` indexes ``(task_id, started_at)``, so SQLite sorts that
+    card's finished runs before the LIMIT applies. A card with thousands of
+    runs therefore pays that sort on every tick. The query and this docstring
+    must agree: what runs below is ``ORDER BY ended_at DESC LIMIT ?``.
+    """
+    rows = conn.execute(
+        "SELECT outcome FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC LIMIT ?",
+        (task_id, limit),
+    ).fetchall()
+    streak = 0
+    for row in rows:
+        if row["outcome"] == "rate_limited":
+            streak += 1
+            continue
+        break
+    return streak
+
+
+def _effective_rate_limit_cooldown(
+    conn: sqlite3.Connection, task_id: str, base_cooldown: int,
+) -> int:
+    """The cooldown this card must wait, given how long the quota wall has lasted.
+
+    The base cooldown applies to the first rate-limited run. Each CONSECUTIVE
+    rate-limited run of the same card doubles it (``base * 2**(streak-1)``),
+    capped at ``kanban.rate_limit_backoff_cap_seconds``. A provider that states
+    no reset window leaves the flat cooldown as the only spacing, and a flat
+    cooldown probes a multi-hour wall every base interval for the whole wall;
+    the backoff keeps the first probe prompt and stretches as the wall proves
+    persistent.
+
+    A cap of 0 disables the backoff (every retry waits the base cooldown), and
+    so does a base cooldown of 0 (the whole path is disabled there).
+
+    The cap is a CEILING, never a floor. An operator who raises the base
+    cooldown above the cap (base=7200 with the default cap=3600) must never get
+    a wait SHORTER than the base: that would make the retry MORE aggressive
+    than the flat cooldown exactly when the quota wall persists — the opposite
+    of what the backoff is for. The effective ceiling is therefore
+    ``max(cap, base_cooldown)``, so with cap < base the series stays at the
+    base (7200, 7200, ...) instead of collapsing to the cap (3600, 3600, ...).
+    An operator who wants the wait to grow past the base raises the cap too.
+
+    This is the FLOOR of the wait, not the whole wait: the card's persisted
+    per-card jitter offset is ADDED on top of it (see ``respawn_deadline``).
+    The two solve different problems and compose — the jitter breaks the HERD
+    of cards that hit the wall together, the backoff stretches the wait of the
+    ONE card that keeps hitting it.
+    """
+    if base_cooldown <= 0:
+        return base_cooldown
+    cap = _kb._resolve_rate_limit_backoff_cap_seconds()
+    if cap <= 0:
+        return base_cooldown
+    streak = _consecutive_rate_limited_runs(conn, task_id)
+    if streak <= 1:
+        return base_cooldown
+    # base * 2**(streak-1), saturating at the effective cap; the shift is
+    # bounded so a long streak cannot build a huge integer. The ceiling is
+    # max(cap, base): a cap below the base would otherwise SHORTEN the wait
+    # below the flat cooldown the operator asked for.
+    scaled = base_cooldown << min(streak - 1, 30)
+    return min(scaled, max(cap, base_cooldown))
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
     release_detail: Optional[dict] = None,
@@ -229,10 +308,22 @@ def check_respawn_guard(
             # Cooldown disabled — respawn immediately, skipping blocker_auth so
             # the stamped rate-limit text doesn't re-trap the task.
             return None
+        # Consecutive rate-limited runs of THIS card stretch the wait: the first
+        # probe waits the base cooldown, each further one doubles it up to the
+        # backoff cap. A provider that states no reset window (no reset_at /
+        # resets_in / retry_after) otherwise leaves a flat cooldown probing a
+        # multi-hour quota wall every base interval for the whole wall.
+        #
+        # The per-card jitter offset is ADDED on top of that stretched floor
+        # (see ``respawn_deadline``): the backoff stretches the wait of the ONE
+        # card that keeps hitting the wall, the jitter keeps the cards that hit
+        # it together from coming back together. They compose, they do not
+        # compete.
+        effective = _effective_rate_limit_cooldown(conn, task_id, rl_cooldown)
         ended_at = _kb._to_epoch(latest_run["ended_at"])
-        deadline = respawn_deadline(latest_run, ended_at, rl_cooldown)
+        deadline = respawn_deadline(latest_run, ended_at, effective)
         if deadline is None and ended_at is not None:
-            deadline = ended_at + rl_cooldown
+            deadline = ended_at + effective
         if deadline is not None and now < deadline:
             return "rate_limit_cooldown"
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
