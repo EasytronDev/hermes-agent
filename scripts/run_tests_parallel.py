@@ -55,6 +55,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor, Future
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -87,6 +88,248 @@ def _rmtree_force(path: str) -> None:
         except OSError:
             pass
     shutil.rmtree(path, onerror=_chmod_retry)
+
+
+# ── s6 gateway-slot cleanup ───────────────────────────────────────────────────
+# The container's per-profile gateway slots live in a FIXED path
+# (``hermes_cli.service_manager.S6_DYNAMIC_SCANDIR`` = /run/hermes-service), which
+# is NOT redirected by the test sandbox: conftest redirects HERMES_HOME but the
+# scandir is a hardcoded module constant. So every test that creates a profile
+# (``hermes profile create`` → the s6-register hook) leaves a REAL slot behind in
+# the production container's scandir.
+#
+# The slot outlives the test for two reasons, and BOTH have to be closed:
+#   1. the profile dir lives under the test's HERMES_HOME (a tmpdir) → pytest
+#      deletes it, but the slot dir in /run/hermes-service has no such owner;
+#   2. the per-file cleanup kills the process and removes the temproot, but
+#      nothing ever unregisters the s6 slot.
+#
+# Left behind, the slots accumulate across runs (43 observed on one host) and
+# each one is a supervised s6 service: the nested s6-svscan spawns a
+# s6-supervise + s6-log pair per slot, and the profile-gateways reconciler
+# walks them on every rescan. Under enough accumulated slots the host load
+# average climbs into the hundreds and the production gateway gets SIGTERM'd
+# mid-turn (observed: loadavg 120, gateway down 3x in one day).
+#
+# The cleanup below unregisters ONLY slots whose profile has no home on disk,
+# so a real profile's slot is never touched.
+
+def _gateway_scandir() -> Optional[Path]:
+    """The container's per-profile gateway scandir, or None off-container.
+
+    Read from the module constant rather than hardcoded, so a future relocation
+    of the constant is followed automatically.
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from hermes_cli.service_manager import S6_DYNAMIC_SCANDIR
+    except (ImportError, OSError):
+        return None
+    try:
+        scandir = Path(S6_DYNAMIC_SCANDIR)
+    except TypeError:
+        return None
+    return scandir if scandir.is_dir() else None
+
+
+def _real_profile_names(home: Path) -> set:
+    """Names of profiles that have a home directory (so their slot is legitimate)."""
+    names = set()
+    profiles_dir = home / "profiles"
+    try:
+        for entry in profiles_dir.iterdir():
+            if entry.is_dir() and not entry.name.startswith("_"):
+                names.add(entry.name)
+    except OSError:
+        pass
+    return names
+
+
+# The container image's Hermes root: the image mounts the writable state at
+# /opt/data, the default profile's HERMES_HOME IS /opt/data, and every named
+# profile's home is /opt/data/profiles/<name>. A deployment constant of the
+# image (the same default hermes_cli/service_manager.py and
+# hermes_cli/container_boot.py read) — NOT a property of the current run.
+_PRODUCTION_HERMES_ROOT = Path("/opt/data")
+
+# How old an orphan slot must be before the START-of-run cleanup reclaims it.
+# A slot a CONCURRENT run is still using was created seconds ago; removing it
+# would break that run's test. A slot a previous run left behind is minutes or
+# hours old by the time the next run starts.
+_ORPHAN_SLOT_MIN_AGE_SECONDS = 1800
+
+
+def _production_home_candidates() -> list[Path]:
+    """Where a PRODUCTION Hermes root can be, in trust order.
+
+    * the container image's root (``/opt/data``);
+    * the root that owns the run's ``HERMES_HOME`` when that home is a profile
+      home (``<root>/profiles/<name>``) — the same root, addressed through the
+      profile this run happens to be under.
+
+    The run's own ``HERMES_HOME`` is deliberately NOT a candidate on its own:
+    the test sandbox moves it to a scratch dir, and a scratch dir that happens
+    to carry a ``profiles/`` directory says NOTHING about which gateways are
+    running. Preferring it (as this used to) is how the cleanup unregistered
+    LIVE production gateways — the one failure it exists to prevent.
+    """
+    candidates = [_PRODUCTION_HERMES_ROOT]
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        env_path = Path(env_home)
+        if env_path.parent.name == "profiles":
+            candidates.append(env_path.parent.parent)
+    return candidates
+
+
+def _production_homes() -> list[Path]:
+    """The production Hermes roots present on this host (empty when none is)."""
+    return [c for c in _production_home_candidates() if (c / "profiles").is_dir()]
+
+
+def _legit_profile_names(homes: list[Path]) -> set[str]:
+    """Profile names whose s6 slot is legitimate — a live gateway's slot.
+
+    A slot is legitimate when a profile with that name has a home under a
+    PRODUCTION root. The root profile's slot (``gateway-default``) maps to the
+    root itself, so it is legitimate too.
+    """
+    names: set[str] = set()
+    for home in homes:
+        names |= _real_profile_names(home)
+    names.add("default")
+    return names
+
+
+def _is_registerable_profile_name(name: str) -> bool:
+    """True when *name* is a name Hermes could have registered as a slot.
+
+    ``validate_profile_name`` is the gate the s6 manager applies, and it
+    raises ``ValueError`` — NOT ``RuntimeError`` — for a name it rejects. A
+    slot whose name it rejects was never registered by Hermes, so asking the
+    manager to unregister it raises instead of removing anything.
+    """
+    try:
+        from hermes_cli.service_manager import validate_profile_name
+    except (ImportError, RuntimeError):  # runner invoked outside the repo
+        return True
+    try:
+        validate_profile_name(name)
+    except ValueError:
+        return False
+    return True
+
+
+def _cleanup_orphan_gateway_slots(*, min_age_seconds: int = 0) -> None:
+    """Unregister s6 gateway slots left behind by tests (no profile on disk).
+
+    A slot is an orphan when its ``gateway-<name>`` dir exists in the scandir
+    but no ``<production home>/profiles/<name>`` directory exists. The root
+    profile's slot (``gateway-default``) maps to the home itself, so it is
+    never an orphan.
+
+    The scandir is the PRODUCTION container's SHARED one: the live gateways'
+    slots and the slots the test suite registers sit side by side in it. Only
+    the PRODUCTION homes decide what is legitimate — the run's own
+    ``HERMES_HOME`` is a scratch dir and says nothing about what is running
+    (see ``_production_home_candidates``).
+
+    Uses the supported ``S6ServiceManager.unregister_profile_gateway`` (s6-svc -d
+    → s6-svwait -D → s6-svscanctl -an → rmtree) so s6 reaps the supervise child
+    and releases its handles; a bare rmtree would leave the supervise process
+    running against a deleted directory.
+
+    ``min_age_seconds`` skips slots younger than that: the START-of-run pass
+    uses it so a CONCURRENT run's in-flight slots are left alone.
+    """
+    scandir = _gateway_scandir()
+    if scandir is None:
+        return
+    try:
+        from hermes_cli.service_manager import get_service_manager
+        mgr = get_service_manager()
+    except (ImportError, RuntimeError):
+        return
+
+    homes = _production_homes()
+    if not homes:
+        # No production root identified: a live profile cannot be told from an
+        # orphan, so touch NOTHING. Guessing wrong here unregisters a LIVE
+        # gateway — the one failure this cleanup exists to prevent.
+        print("[cleanup] no production Hermes root found — skipping the s6 slot cleanup",
+              file=sys.stderr, flush=True)
+        return
+    legit = _legit_profile_names(homes)
+
+    orphans = []
+    try:
+        for entry in scandir.iterdir():
+            if not entry.is_dir() or not entry.name.startswith("gateway-"):
+                continue
+            name = entry.name[len("gateway-"):]
+            if name in legit:
+                continue
+            if min_age_seconds and _slot_age_seconds(entry) < min_age_seconds:
+                continue
+            orphans.append(name)
+    except OSError:
+        return
+
+    if not orphans:
+        return
+
+    removed: list[str] = []
+    failures = []
+    for name in orphans:
+        if not _is_registerable_profile_name(name):
+            # The manager rejects this name (ValueError, NOT RuntimeError), so
+            # it can never remove the slot. Report it instead of letting the
+            # exception escape and take the whole run's failure report with it.
+            failures.append(f"{name} (not a valid profile name)")
+            continue
+        try:
+            mgr.unregister_profile_gateway(name)
+            removed.append(name)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            # One stuck slot must not stop the others: s6 may refuse to reap a
+            # supervise child that is still shutting down. Report it and go on.
+            failures.append(f"{name} ({exc})")
+    if failures:
+        print(f"[cleanup] could not unregister {len(failures)} orphan s6 gateway slot(s): "
+              f"{'; '.join(failures[:5])}{'...' if len(failures) > 5 else ''}",
+              file=sys.stderr, flush=True)
+    if removed:
+        print(f"[cleanup] removed {len(removed)} orphan s6 gateway slot(s): "
+              f"{', '.join(sorted(removed)[:12])}{'...' if len(removed) > 12 else ''}",
+              flush=True)
+
+
+def _slot_age_seconds(slot: Path) -> float:
+    """Seconds since the slot directory was last changed (its creation, in practice)."""
+    try:
+        return time.time() - slot.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _safe_cleanup_orphan_gateway_slots(*, min_age_seconds: int = 0) -> None:
+    """Run the s6 slot cleanup without ever letting it take the run down.
+
+    The cleanup runs twice per run: at the START, to reclaim the slots a
+    PREVIOUS run left behind — a run that was killed (SIGTERM/SIGKILL) never
+    reached its own cleanup, and the leak this exists to close survives
+    exactly in the runs where it matters most — and at the END, for the slots
+    THIS run opened.
+
+    It must not raise: an exception here escapes ``main()`` and the run's
+    failure report is lost with it.
+    """
+    try:
+        _cleanup_orphan_gateway_slots(min_age_seconds=min_age_seconds)
+    except Exception as exc:  # health: allow BLE001 -- cleanup boundary: the run's own failure report must survive it
+        traceback.print_exc()
+        print(f"[cleanup] skipped: {exc!r}", file=sys.stderr, flush=True)
+
 
 def _runner_scratch_root() -> str:
     """Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
@@ -1629,6 +1872,11 @@ def main() -> int:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
     _sweep_killed_run_roots(_runner_scratch_root())
+    # Reclaim the s6 slots a PREVIOUS run left behind before this run adds its
+    # own: a run that was killed never reached its own cleanup, so the leak
+    # survives exactly in the runs where it matters most. Only slots older than
+    # the age floor are touched — a CONCURRENT run's in-flight slots are fresh.
+    _safe_cleanup_orphan_gateway_slots(min_age_seconds=_ORPHAN_SLOT_MIN_AGE_SECONDS)
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # Duration cache for the timeout scaler: known-slow files get
@@ -1740,7 +1988,9 @@ def main() -> int:
             print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
 
     skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
-
+    # Closes the s6-slot leak the suite opened. It runs BEFORE the failure
+    # report and never raises, so a stuck slot cannot cost the run its report.
+    _safe_cleanup_orphan_gateway_slots()
     if failures:
         _print_failure_report(failures, repo_root)
         return 1
